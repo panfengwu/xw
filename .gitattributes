@@ -1,0 +1,3 @@
+# Preserve the verified plugin input bytes, including mixed line endings on Windows.
+* text=auto eol=lf
+/writing/** -text !eol

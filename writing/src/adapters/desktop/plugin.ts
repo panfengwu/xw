@@ -1,0 +1,189 @@
+import { createHash, randomUUID } from 'node:crypto';
+/**
+ * DSH 电脑版写作插件入口。
+ *
+ * 这个插件作为「写作」预设的一个子行挂载：工具注册在预设作用域里，只对选择该预设的
+ * 会话可见。它不 import 任何 `@deepseek-ai/*` 包，升级 DSH 时只需核对 `dsh-types.ts`
+ * 里声明的接口形状。
+ */
+
+import type { DshHostContext } from './dsh-types.js';
+import { registerBundledSkills } from './bundled-skills.js';
+import { installChapterReadNotes } from './chapter-read-notes.js';
+import { OpeningTrials } from '../../application/opening-trial.js';
+import { installOpeningTrialProjection } from './opening-trial.js';
+import { createStageTrialRuntime, installStageTrialProjection } from './stage-trial.js';
+import { createWorldToolDefinition } from './world-tools.js';
+import { createActorPresetManager, DEFAULT_ACTOR_PRESET } from './actor-preset.js';
+import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
+import { createActorTool } from './actor-tools.js';
+import { StageSpeechEvidence } from '../../application/stage-speech.js';
+import {
+  ALLOWED_GLOBAL_TOOLS,
+  createProbeChainRuntime,
+  createWritingToolDefinitions,
+  installFormalCard,
+  installProbeChain,
+} from './tools.js';
+
+/** Loader 行诊断用的插件名。 */
+export const name = 'writing-core';
+
+/** 需要工具注册表；其余服务在工具执行时按需取得，缺少时返回明确错误。 */
+export const inject = ['tools'];
+
+/** 测试预设可用的插件配置；默认写作为空配置，行为不变。 */
+export interface WritingPluginConfig {
+  /** 不注册这些模型工具（链路测试预设用它去掉 writing_adopt）。 */
+  readonly omitTools?: readonly string[];
+  /** 额外放行的全局工具（测试预设需要 skill 与 propose_action）。 */
+  readonly allowGlobalTools?: readonly string[];
+  /** 开启 Host 侧链路卡片与预览投影（仅测试预设）。 */
+  readonly probeChain?: boolean;
+  /** 人物接戏独立预设：只试读；硬性关闭正式卡/探针并移除正式写入工具。 */
+  readonly stageTrialOnly?: boolean;
+  /** 开启正式卡片采用 kind + 正式预览投影（仅正式候选的隔离预设）。 */
+  readonly formalCard?: boolean;
+  /** Opt in to the protected fragment workspace and preview-only assembly. */
+  readonly segmentedWriting?: boolean;
+  readonly openingTrial?: boolean;
+  /** 仅写作预设：为已完整读取的章节附一条同版定位材料，不改变宿主 read 的原始结果。 */
+  readonly chapterReadNotes?: boolean;
+  /**
+   * F1：世界沙盘与锚点（任务暂存）。默认关闭；关闭时不注册工具、不写文件。
+   */
+  readonly worldSandbox?: boolean;
+  /**
+   * F2：只读作者长期人物资料 `writing_character_profile`。默认关闭。
+   */
+  readonly characterProfiles?: boolean;
+  /**
+   * F2：只读作者情节线薄台账 `writing_plotline_ledger`。默认关闭。
+   */
+  readonly plotlineLedger?: boolean;
+  /**
+   * F3–F8：独立人物演员（按需唤醒，独立子会话）。默认关闭；
+   * 关闭时不注册演员工具、不建子会话、不产生额外模型回合。
+   */
+  readonly characterStage?: boolean;
+  /** 演员阶段的宿主限额；只在 characterStage 开启时生效。 */
+  readonly actorStage?: {
+    /** 同时运行的演员上限，默认 3。 */
+    readonly maxConcurrent?: number;
+    /** 单个演员的时限（毫秒），默认 90000。 */
+    readonly timeoutMs?: number;
+    /** 一个场次最多几拍，默认 2。 */
+    readonly maxBeats?: number;
+    /** 演员子会话使用的预设 ID，默认 writing-character-actor。 */
+    readonly actorPreset?: string;
+  };
+}
+
+/**
+ * 把预设里其它全局工具挡在写作会话之外：写作闭环只暴露本插件工具与预设自带的
+ * 只读材料工具。全局工具名取自实时注册表，避免写死平台相关名称。
+ * 拿不到注册表视图时保持原样，不影响插件激活。
+ * @param ctx 插件上下文。
+ */
+function restrictGlobalTools(ctx: DshHostContext, extraAllowed: readonly string[] = []): void {
+  const allowed = new Set([...ALLOWED_GLOBAL_TOOLS, ...extraAllowed]);
+  try {
+    const definitions = ctx.tools.definitions();
+    const deny = definitions
+      .map(definition => definition.name)
+      .filter(toolName => !allowed.has(toolName));
+    if (deny.length > 0) ctx.tools.restrict({ deny });
+  } catch {
+    // 只读视图不可用时不改动作业面；业务写入仍由插件自己的工具与沙箱约束。
+  }
+}
+
+/**
+ * 注册写作工具并收窄全局工具面。
+ * @param ctx 预设作用域的插件上下文。
+ */
+export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): void {
+  const stageTrialOnly = config.stageTrialOnly === true;
+  // stageTrialOnly 是独立只试读模式：即使外部误配 formalCard/probeChain，也不得创建正式卡或探针。
+  const formalCard = !stageTrialOnly && config.formalCard === true;
+  const probeChain = !stageTrialOnly && config.probeChain === true;
+  const probeEnabled = probeChain || formalCard;
+  const probeRuntime = createProbeChainRuntime(probeEnabled);
+  const worldSandbox = stageTrialOnly || config.worldSandbox === true;
+  const characterProfiles = stageTrialOnly || config.characterProfiles === true;
+  const plotlineLedger = stageTrialOnly || config.plotlineLedger === true;
+  const characterStage = stageTrialOnly || config.characterStage === true;
+  const openingTrial = stageTrialOnly || config.openingTrial === true;
+  const segmentedWriting = stageTrialOnly || config.segmentedWriting === true;
+  registerBundledSkills(ctx);
+  if (config.chapterReadNotes === true) installChapterReadNotes(ctx);
+  const omitted = new Set([
+    ...(config.omitTools ?? []),
+    ...(stageTrialOnly ? ['writing_adopt', 'writing_project_init', 'writing_backfill_apply', 'writing_write_file', 'writing_edit_file', 'writing_delete_file'] : []),
+  ]);
+  const openingTrials = openingTrial ? new OpeningTrials({
+    hash: text => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`,
+    nextId: prefix => `${prefix}-${randomUUID()}`,
+    now: Date.now,
+    normalizePathCase: path => process.platform === 'win32' ? path.toLowerCase() : path,
+  }) : undefined;
+  const hasOpeningPanel = openingTrials !== undefined && installOpeningTrialProjection(ctx);
+  const stageRuntime = stageTrialOnly ? createStageTrialRuntime() : undefined;
+  const hasStageTrialPanel = stageTrialOnly ? installStageTrialProjection(ctx) : false;
+  const stageSpeechEvidence = stageTrialOnly
+    ? new StageSpeechEvidence({ nextRef: () => `speech-${randomUUID().replace(/-/gu, '').slice(0, 12)}` })
+    : undefined;
+  const readOnly = { characterProfiles, plotlineLedger };
+  const definitions = createWritingToolDefinitions(
+    ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence,
+  );
+  // F1：世界沙盘是显式选择的能力；默认关闭时不注册工具、不写任何沙盘文件。
+  if (worldSandbox) definitions.push(createWorldToolDefinition(ctx));
+  // F3–F8：独立演员同样默认关闭。开着才建预设、注册工具；预设本身按需才注册。
+  if (characterStage) {
+    const actorPreset = config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET;
+    const presets = createActorPresetManager(ctx, actorPreset, stageTrialOnly ? STAGE_ACTOR_BOUNDARY : undefined);
+    const actor = createActorTool({
+      ctx,
+      actorPreset,
+      ensurePreset: async () => {
+        const ensured = await presets.ensure();
+        return ensured.ok ? { ok: true } : { ok: false, code: ensured.code, message: ensured.message };
+      },
+      stageTrialOnly,
+      ...(stageSpeechEvidence === undefined ? {} : { speechEvidence: stageSpeechEvidence }),
+      maxConcurrent: config.actorStage?.maxConcurrent ?? (stageTrialOnly ? 2 : 3),
+      timeoutMs: config.actorStage?.timeoutMs ?? (stageTrialOnly ? 60_000 : 90_000),
+      maxBeats: config.actorStage?.maxBeats ?? 2,
+    });
+    definitions.push(actor.tool);
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => () => {
+        actor.dispose();
+        stageSpeechEvidence?.dispose();
+        void presets.dispose();
+      }, 'writing-core: actor stage');
+    }
+  }
+  if (stageTrialOnly && typeof ctx.tools.guard === 'function') {
+    const blocked = new Set(['propose_action', 'writing_adopt', 'writing_project_init', 'writing_backfill_apply', 'writing_write_file', 'writing_edit_file', 'writing_delete_file']);
+    const guard = ctx.tools.guard.bind(ctx.tools);
+    const install = (): (() => void) => guard(exec => blocked.has(exec.name) ? '人物接戏模式只试读，不能使用正式写入/登记工具' : undefined);
+    if (typeof ctx.effect === 'function') ctx.effect(install, 'writing-core: stage trial tool guard');
+    else install();
+  }
+  for (const definition of definitions) {
+    if (omitted.has(definition.name)) continue;
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => ctx.tools.register(definition), `writing-core:${definition.name}`);
+    } else {
+      ctx.tools.register(definition);
+    }
+  }
+  if (probeChain) installProbeChain(ctx, probeRuntime);
+  if (formalCard) installFormalCard(ctx, probeRuntime);
+  // 人物接戏模式即使外层沿用 skill + propose_action，也只保留 skill；正式卡入口硬关闭。
+  restrictGlobalTools(ctx, stageTrialOnly
+    ? (config.allowGlobalTools ?? []).filter(name => name === 'skill')
+    : config.allowGlobalTools ?? []);
+}

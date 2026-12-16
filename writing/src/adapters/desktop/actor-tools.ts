@@ -1,0 +1,762 @@
+/**
+ * F3–F8 演员工具（默认不注册）：开一场、按需唤醒、选用候选、下一拍、撤换与证据。
+ *
+ * 工具只做参数校验、会话/工作区绑定、材料装配与结果渲染。身份核验、材料裁切、
+ * 调度与投递规则在应用层与领域层；正式正文、审核、采用与正式索引都不在这里改。
+ */
+
+import { ActorStage } from '../../application/actor-stage.js';
+import type { ActorMaterialPort, ActorStageDeps } from '../../application/actor-stage.js';
+import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
+import { stageHandoffUnseenParts } from '../../domain/stage-handoff.js';
+import type { ActorKnowledgeInput, ActorPriorHeard, ActorPriorSaid, ActorRelationshipInput } from '../../domain/actor-context.js';
+import type { StageParticipant, StageReach, StageScene, StageSpokenCutInput } from '../../domain/actor-stage.js';
+import type { CallContext } from '../../application/ports.js';
+import type { RelationshipQueryResult, ActorKnowledgeQueryResult, KnowledgeQueryResult, StatusResult, WritingService } from '../../application/writing-service.js';
+import { checkContinuation } from './continuation-check.js';
+import { createNativeActorRuntime, STAGE_ACTOR_OUTPUT_SCHEMA } from './actor-runtime.js';
+import { mapSelectedActorKnowledge, selectActorKnowledge } from './actor-knowledge-selection.js';
+import type { DshContentBlock, DshHostContext, DshJsonValue, DshToolDefinition, DshToolRunContext } from './dsh-types.js';
+import {
+  argsRecord,
+  callContext,
+  createService,
+  genericCard,
+  optionalArray,
+  optionalString,
+  optionalStringArray,
+  renderFailure,
+  renderLines,
+  requireRuntime,
+  requiredString,
+  toJson,
+  ToolArgsError,
+} from './tools.js';
+import type { ToolRuntime } from './tools.js';
+
+const ACTIONS = ['open', 'dispatch', 'select', 'next', 'withdraw', 'evidence'] as const;
+
+/** 演员工具选项。 */
+export interface ActorToolOptions {
+  readonly ctx: DshHostContext;
+  readonly actorPreset: string;
+  readonly ensurePreset: () => Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }>;
+  readonly maxConcurrent: number;
+  readonly timeoutMs: number;
+  readonly maxBeats: number;
+  /** 仅 stageTrialOnly 内部演员选材：不改普通工具参数或普通模式。 */
+  readonly stageTrialOnly?: boolean;
+  /** 仅 stage 试读：与本插件 writing_draft 共用的内存说听证据。 */
+  readonly speechEvidence?: import('../../application/stage-speech.js').StageSpeechEvidence;
+  /** 测试夹具可注入确定性材料；生产入口不传，仍走真实写作用例。 */
+  readonly materials?: ActorMaterialPort;
+  /**
+   * 运行时构造。默认接原生隔离子会话；测试用确定性替身经此注入，
+   * 替身结果不能当作原生调用已通过。
+   */
+  readonly createRuntime?: (input: {
+    readonly ctx: DshHostContext;
+    readonly agent: ToolRuntime['agent'];
+    readonly actorPreset: string;
+    readonly ensurePreset: ActorToolOptions['ensurePreset'];
+    readonly timeoutMs: number;
+    /** 仅 stage 试读会传入；普通入口省略。 */
+    readonly actorBoundary?: string;
+    readonly actorOutputSchema?: Record<string, unknown>;
+  }) => ActorStageDeps['runtime'];
+}
+
+interface StageEntry {
+  stage: ActorStage;
+  readonly workspaceKey: string;
+  /** 当前工具调用的运行时；材料读取与接点复核都用它，避免沿用旧调用的取消信号。 */
+  current: ToolRuntime | undefined;
+  readonly scenes: Map<string, { readonly projectDir: string | undefined }>;
+}
+
+function mapKnowledge(result: KnowledgeQueryResult): readonly ActorKnowledgeInput[] {
+  if (result.ok !== true) return [];
+  return result.knowledge.map(item => ({
+    ...(item.content === undefined ? {} : { text: item.content }),
+    ...(item.acquisition === undefined ? {} : { acquisition: item.acquisition }),
+    ...(item.belief === undefined ? {} : { belief: item.belief }),
+    ...(item.memory === undefined ? {} : { memory: item.memory }),
+    ...(item.withheld === undefined ? {} : { withheld: item.withheld }),
+  }));
+}
+
+function mapRelationships(result: RelationshipQueryResult): readonly ActorRelationshipInput[] {
+  if (result.ok !== true) return [];
+  return result.relationships.map(raw => {
+    const row = raw as unknown as Record<string, unknown>;
+    if (row.direction === 'incoming') {
+      return {
+        direction: 'incoming',
+        ...(typeof row.holder === 'string' && row.holder.length > 0 ? { person: row.holder } : {}),
+        ...(typeof row.perception === 'string' && row.perception.length > 0 ? { perception: row.perception } : {}),
+      };
+    }
+    return {
+      direction: 'self',
+      ...(typeof row.target === 'string' && row.target.length > 0 ? { person: row.target } : {}),
+      ...(typeof row.change === 'string' && row.change.length > 0 ? { change: row.change } : {}),
+      ...(typeof row.cause === 'string' && row.cause.length > 0 ? { cause: row.cause } : {}),
+    };
+  });
+}
+
+function renderActorStage(value: DshJsonValue): DshContentBlock[] {
+  const result = value as unknown as Record<string, unknown>;
+  if (result.ok === false) return renderFailure(result);
+  const action = String(result.action ?? '');
+  const lines: (string | undefined)[] = [];
+  const scene = result.scene as Record<string, unknown> | undefined;
+  if (scene !== undefined) {
+    const predecessor = scene.predecessor as Record<string, unknown> | undefined;
+    lines.push('演员场次（候选只给主写手，不写正式记录）',
+      `场景：${String(scene.sceneId)} · 第 ${String(scene.beat)} 拍`,
+      scene.registered === true
+        ? `接点：作品 ${String(scene.projectId)} · 支线 ${String(scene.branchId)} · 任务 ${String(scene.continuationId)} · 前章第 ${String(predecessor?.order)} 章（${String(predecessor?.revisionId)}）`
+        : '接点：未登记首章的临时身份（不伪造已登记前章）',
+      `地点：${String(scene.location)}`);
+    if (scene.withdrawn === true) lines.push('状态：已撤换；旧候选与旧后续都无效。');
+    const unresolved = Array.isArray(scene.unresolved) ? scene.unresolved.map(String) : [];
+    if (unresolved.length > 0) {
+      lines.push('', '仍待决定（只给主写手，不发演员）：');
+      for (const item of unresolved) lines.push(`- ${item}`);
+    }
+  }
+  if (action === 'open') {
+    if (typeof result.priorHeardNote === 'string' && result.priorHeardNote.length > 0) {
+      lines.push(result.priorHeardNote);
+    }
+    const wake = Array.isArray(result.wake) ? result.wake.map(String) : [];
+    const limits = result.limits as Record<string, unknown> | undefined;
+    lines.push('', `本场上限：每拍最多唤醒 ${String(limits?.maxConcurrent ?? '(未报)')} 人，最多 ${String(limits?.maxBeats ?? '(未报)')} 拍。超过上限会明确拒绝，不会悄悄删人。`);
+    lines.push(`本拍会唤醒：${wake.length === 0 ? '无' : wake.join('、')}`);
+    lines.push('下一步：writing_actor_stage dispatch(sceneId) 收候选；不要自己替人物说话。');
+    lines.push('跨会话续写提醒：接上一刻时，前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；别把已经答过的旧话当成新问题，也不要从前章自动猜事实或把全文塞给角色。');
+  }
+  const rows = Array.isArray(result.rows) ? result.rows as Record<string, unknown>[] : [];
+  if (typeof result.spokenCutsNote === 'string' && result.spokenCutsNote.length > 0) {
+    lines.push('', result.spokenCutsNote);
+  }
+  if (rows.length > 0) {
+    lines.push('', '人物候选与调用状态（失败、超时、取消都不是沉默）：');
+    for (const row of rows) {
+      const candidate = row.candidate as Record<string, unknown> | undefined;
+      const status = String(row.status);
+      if (status === 'candidate' && candidate !== undefined) {
+        lines.push(`- ${String(row.actor)} · 候选 ${String(candidate.candidateId)} · ${String(candidate.outcome)}`);
+        lines.push(`  「${String(candidate.text)}」`);
+        if (typeof candidate.actionText === 'string' && candidate.actionText.length > 0) lines.push(`  同刻动作：「${candidate.actionText}」`);
+        if (typeof candidate.privateNote === 'string') lines.push(`  私下顾虑（只给写手）：${candidate.privateNote}`);
+        continue;
+      }
+      if (status === 'silent') {
+        lines.push(`- ${String(row.actor)} · 主动沉默（不是失败）`);
+        const note = candidate?.privateNote;
+        if (typeof note === 'string') lines.push(`  私下顾虑（只给写手）：${note}`);
+        continue;
+      }
+      lines.push(`- ${String(row.actor)} · ${status}${row.code === undefined ? '' : ` · ${String(row.code)}`}${row.message === undefined ? '' : `：${String(row.message)}`}`);
+    }
+  }
+  if ((action === 'select' || action === 'next') && typeof result.speechRef === 'string' && result.speechRef.length > 0) {
+    lines.push(
+      '',
+      action === 'select'
+        ? `本拍选用说听短引用：${result.speechRef}（只代表本拍选用；新拍另选会另给引用）`
+        : `上一拍已更新说听短引用：${result.speechRef}（只代表上一拍转交；新拍尚未选用时不要当成本拍引用）`,
+      '主写手后续确认本版取舍时，在 writing_draft 的 speechRetentions 里引用；不能自填说者、听者、台词或裁切。',
+    );
+    const speechItems = Array.isArray(result.speechItems) ? result.speechItems as Record<string, unknown>[] : [];
+    if (speechItems.length > 0) {
+      lines.push(`逐人说听项引用（只给主写手）：${speechItems.map(item => `${String(item.speaker)}→${String(item.utteranceRef)}`).join('；')}`);
+    }
+  }
+  const inactive = Array.isArray(result.inactive) ? result.inactive as Record<string, unknown>[] : [];
+  if (inactive.length > 0) {
+    lines.push('', `未唤醒：${inactive.map(item => `${String(item.actor)}（${String(item.feedback)}）`).join('、')}`);
+  }
+  const selected = Array.isArray(result.selected) ? result.selected as Record<string, unknown>[] : [];
+  if (selected.length > 0) {
+    lines.push('', '已选用（仍只是候选，不是已发生；写进正文由主写手决定）：');
+    for (const item of selected) {
+      lines.push(`- ${String(item.actor)} · ${String(item.outcome)}：「${String(item.text)}」`);
+      if (typeof item.actionText === 'string' && item.actionText.length > 0) lines.push(`  同刻动作：「${item.actionText}」`);
+    }
+  }
+  const privateNotes = Array.isArray(result.privateNotes) ? result.privateNotes as Record<string, unknown>[] : [];
+  for (const note of privateNotes) lines.push(`- ${String(note.actor)} 的私下顾虑（不传给别的演员）：${String(note.note)}`);
+  const evidence = Array.isArray(result.evidence) ? result.evidence as Record<string, unknown>[] : [];
+  if (evidence.length > 0 && action !== 'evidence') {
+    lines.push('', '实际调用证据（摘要）：');
+    for (const item of evidence) {
+      const model = item.model as Record<string, unknown> | undefined;
+      lines.push(`- ${String(item.actor)} · ${item.requestVerified === true ? '请求已核对' : '请求未核对'} · 工具面 ${Array.isArray(item.toolNames) ? item.toolNames.map(String).join('、') : '(空)'} · 模型 ${String(model?.provider)}/${String(model?.model)} · 子会话 ${String(item.childSessionId ?? '(无)')} · 去除环境消息 ${String(item.strippedContexts ?? 0)} · 最终材料 ${String(item.finalMaterialSha256 ?? '(未核)')}${item.rejectionReason === undefined ? '' : ` · 拒绝原因 ${String(item.rejectionReason)}`}`);
+    }
+  }
+  if (action === 'evidence') {
+    lines.push('', '每位演员实际收到的最终消息（逐字；不是摘要）：');
+    for (const item of evidence) {
+      const model = item.model as Record<string, unknown> | undefined;
+      lines.push(`--- ${String(item.actor)} ---`,
+        `子会话：${String(item.childSessionId ?? '(无)')} · 模型：${String(model?.provider)}/${String(model?.model)} · 隔离：${String(item.isolation)} · 请求已核对：${item.requestVerified === true ? '是' : '否'}`,
+        `工具面：${Array.isArray(item.toolNames) ? item.toolNames.map(String).join('、') : '(空)'} · 提示词哈希：${String(item.promptSha256)} · 去除环境消息：${String(item.strippedContexts ?? 0)} · 最终材料哈希：${String(item.finalMaterialSha256 ?? '(未核)')} · 状态：${String(item.status)}`,
+        ...(item.rejectionReason === undefined ? [] : [`拒绝原因：${String(item.rejectionReason)}`]),
+        '===== 最终消息开始 =====', String(item.finalMessage), '===== 最终消息结束 =====');
+    }
+    if (evidence.length === 0) lines.push('本场还没有实际发出过请求。');
+    lines.push('读者只看正文；这些是后台证据，不写进试读稿。');
+  }
+  if (action === 'withdraw') lines.push('撤换完成：候选、选用与在途回执全部作废。');
+  return renderLines(lines);
+}
+
+function containsStandaloneTerm(text: string, fragment: string): boolean {
+  let index = text.indexOf(fragment);
+  while (index >= 0) {
+    const before = index > 0 ? (text[index - 1] ?? '') : '';
+    const after = text[index + fragment.length] ?? '';
+    const glued = (char: string): boolean => char.length > 0 && /[\p{L}\p{N}_]/u.test(char);
+    if (!glued(before) && !glued(after)) return true;
+    index = text.indexOf(fragment, index + 1);
+  }
+  return false;
+}
+
+/** 一字半句容易与无关动作中文字偶然重合；有两个以上文字/数字的半句按原文整段匹配。 */
+function hasLongHalfFragment(fragment: string): boolean {
+  let count = 0;
+  for (const char of fragment) {
+    if (/[\p{L}\p{N}]/u.test(char)) count += 1;
+    if (count >= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * 创建演员工具与清理句柄。只有 characterStage 显式开启时才安装。
+ * @param options 上下文、演员预设与限额。
+ */
+export function createActorTool(options: ActorToolOptions): { readonly tool: DshToolDefinition; readonly dispose: () => void } {
+  const entries = new Map<string, StageEntry>();
+
+  // recognizedFrom 仅 stageTrialOnly 支持；未传或空串字段完全省略。
+  const recognizedFromArg = (row: Record<string, unknown>): string | undefined => {
+    if (options.stageTrialOnly !== true) return undefined;
+    const value = row.recognizedFrom;
+    if (value === undefined || value === '') return undefined;
+    if (typeof value !== 'string') throw new ToolArgsError('recognizedFrom 必须是字符串');
+    return value;
+  };
+  const reheardArg = (row: Record<string, unknown>): boolean | undefined => {
+    if (options.stageTrialOnly !== true || !Object.hasOwn(row, 'reheard')) return undefined;
+    const value = row.reheard;
+    if (value === undefined) return undefined;
+    if (typeof value !== 'boolean') throw new ToolArgsError('reheard 必须是布尔值');
+    return value;
+  };
+  const reachArg = (row: Record<string, unknown>): StageReach[] | undefined => {
+    if (options.stageTrialOnly !== true || !Object.hasOwn(row, 'reach')) return undefined;
+    const value = row.reach;
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) throw new ToolArgsError('reach 必须是数组');
+    return value as StageReach[];
+  };
+  const spokenCutsArg = (row: Record<string, unknown>): StageSpokenCutInput[] | undefined => {
+    if (options.stageTrialOnly !== true || !Object.hasOwn(row, 'spokenCuts')) return undefined;
+    const value = row.spokenCuts;
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) throw new ToolArgsError('spokenCuts 必须是数组');
+    return value.map((item, index) => {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        throw new ToolArgsError(`spokenCuts[${String(index)}] 必须是对象`);
+      }
+      const cut = item as Record<string, unknown>;
+      if (Object.keys(cut).length !== 2 || !Object.hasOwn(cut, 'fromCandidateId') || !Object.hasOwn(cut, 'spoken')) {
+        throw new ToolArgsError(`spokenCuts[${String(index)}] 必须严格为 fromCandidateId/spoken`);
+      }
+      return {
+        fromCandidateId: requiredString(cut, 'fromCandidateId'),
+        spoken: requiredString(cut, 'spoken'),
+      };
+    });
+  };
+  const priorHeardNote = '本场有旧闻（priorHeard）会由程序自动投给对应演员；position 只需交代眼下，不要在 position/perceptions 重投。若本场确实又听见同一句，请给 heard 指定在场说话人，或用该条 perception 的 reheard=true 标为本场重听。';
+  const priorHeardOverlap = '开场旧闻重叠（可重试歧义）：该人物的选版旧闻（priorHeard）会由程序自动投给本人；position 只需交代眼下，不要在 position/perceptions 重投。请修正后重试 open；若本场确实又听见同一句，请给 heard 指定在场说话人（recognizedFrom），或用该条 perception 的 reheard=true 明确标为本场重听（仍走原有来源校验）。';
+
+  function materialsFor(entry: StageEntry): ActorMaterialPort {
+    return {
+      async load({ scene, actor }) {
+        if (!scene.registered) return { ok: true, knowledge: [], relationships: [] };
+        const runtime = entry.current;
+        if (runtime === undefined) return { ok: false, code: 'material_unavailable', message: '当前没有可用的工具调用上下文' };
+        const meta = entry.scenes.get(scene.sceneId);
+        const callCtx: CallContext = await callContext(runtime);
+        const service = createService(runtime, options.stageTrialOnly === true);
+        const status = await service.status(callCtx, {
+          ...(meta?.projectDir === undefined ? {} : { projectDir: meta.projectDir }),
+          continuationId: scene.continuationId as string,
+        });
+        const checked = checkContinuation(status, scene);
+        if (checked.ok !== true) return { ok: false, code: checked.code, message: checked.message };
+        if (status.ok !== true || status.kind !== 'continuation') {
+          return { ok: false, code: 'material_status_failed', message: '读不到续写任务状态' };
+        }
+        const projectDir = status.projectDir;
+        const prior = options.stageTrialOnly === true
+          ? await service.queryStagePriorHeard(callCtx, { projectDir, continuationId: scene.continuationId as string, actor })
+          : { ok: true as const, priorHeard: [] };
+        if (prior.ok !== true) return { ok: false, code: prior.code, message: prior.message };
+        const priorSaid: { readonly ok: true; readonly priorSaid: readonly ActorPriorSaid[] } | { readonly ok: false; readonly code: string; readonly message: string } = options.stageTrialOnly === true
+          ? await service.queryStagePriorSaid(callCtx, { projectDir, continuationId: scene.continuationId as string, actor })
+          : { ok: true as const, priorSaid: [] };
+        if (priorSaid.ok !== true) return { ok: false, code: priorSaid.code, message: priorSaid.message };
+        const knowledge = options.stageTrialOnly === true
+          ? await service.queryActorKnowledge(callCtx, { projectDir, continuationId: scene.continuationId as string, holder: actor })
+          : await service.queryKnowledge(callCtx, {
+            projectDir, continuationId: scene.continuationId as string, view: 'character', holder: actor, limit: 30,
+          });
+        if (knowledge.ok !== true) return { ok: false, code: knowledge.code, message: knowledge.message };
+        const atCut = options.stageTrialOnly === true ? (knowledge as ActorKnowledgeQueryResult).atCut : undefined;
+        const relationships = await service.queryRelationships(callCtx, {
+          projectDir, continuationId: scene.continuationId as string, view: 'character', holder: actor, limit: 30,
+        });
+        if (relationships.ok !== true) return { ok: false, code: relationships.code, message: relationships.message };
+        return {
+          ok: true,
+          knowledge: options.stageTrialOnly === true
+            ? mapSelectedActorKnowledge(selectActorKnowledge(knowledge.knowledge, scene, actor))
+            : mapKnowledge(knowledge),
+          relationships: mapRelationships(relationships),
+          ...(atCut === undefined || atCut.length === 0 ? {} : { atCut }),
+          ...(prior.priorHeard.length === 0 ? {} : { priorHeard: prior.priorHeard }),
+          ...(priorSaid.priorSaid.length === 0 ? {} : { priorSaid: priorSaid.priorSaid }),
+        };
+      },
+    };
+  }
+
+  async function verifyOpeningTarget(
+  service: WritingService,
+  callCtx: CallContext,
+  projectDir: string | undefined,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }> {
+  let status: StatusResult;
+  try {
+    status = await service.status(callCtx, projectDir === undefined ? {} : { projectDir });
+  } catch (error) {
+    return { ok: false, code: 'stage_opening_unverified', message: `无法核实这个目录是不是未登记新作：${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (status.ok === true) {
+    return {
+      ok: false, code: 'stage_opening_project_registered',
+      message: '这个目录已经登记作品；临时首章身份不能代替已有接点，请先用 writing_begin 取得真实续写任务',
+    };
+  }
+  if (status.code !== 'project_not_initialized') {
+    return { ok: false, code: 'stage_opening_unverified', message: `无法确认这个目录是未登记新作：${status.message}` };
+  }
+  const dir = projectDir ?? '.';
+  let stat: Awaited<ReturnType<CallContext['workspace']['stat']>>;
+  try {
+    stat = await callCtx.workspace.stat(dir);
+  } catch (error) {
+    return { ok: false, code: 'stage_opening_unverified', message: `无法核实目录：${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (stat.ok !== true) return { ok: false, code: 'stage_opening_unverified', message: `无法核实目录：${stat.message}` };
+  if (!stat.exists) return { ok: false, code: 'stage_opening_project_invalid', message: `目录不存在：${dir}` };
+  if (stat.kind !== 'directory') return { ok: false, code: 'stage_opening_project_invalid', message: `不是目录：${dir}` };
+  return { ok: true };
+}
+async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }> {
+    const runtime = entry.current;
+    if (runtime === undefined) return { ok: false, code: 'stage_runtime_unavailable', message: '当前没有可用的工具调用上下文' };
+    const callCtx = await callContext(runtime);
+    if (callCtx.workspace.rootDisplay !== scene.workspaceKey) {
+      return { ok: false, code: 'stage_workspace_changed', message: '会话已换到别的工作区；旧场景与候选不再有效' };
+    }
+    const meta = entry.scenes.get(scene.sceneId);
+    const service = createService(runtime, options.stageTrialOnly === true);
+    if (!scene.registered) return verifyOpeningTarget(service, callCtx, meta?.projectDir);
+    const status = await service.status(callCtx, {
+      ...(meta?.projectDir === undefined ? {} : { projectDir: meta.projectDir }),
+      continuationId: scene.continuationId as string,
+    });
+    const checked = checkContinuation(status, scene);
+    if (checked.ok !== true) return checked;
+    if (options.stageTrialOnly === true) {
+      const handoff = await service.verifyStageHandoff(callCtx, {
+        ...(meta?.projectDir === undefined ? {} : { projectDir: meta.projectDir }),
+        continuationId: scene.continuationId as string,
+      });
+      if (handoff.ok !== true) return handoff;
+    }
+    return checked;
+  }
+
+  function workspaceRootFor(runtime: ToolRuntime): string {
+    return runtime.workingDirectory.get(runtime.agent.session) || runtime.agent.session.header?.cwd || '';
+  }
+
+  function entryFor(runtime: ToolRuntime): StageEntry {
+    const sessionId = runtime.agent.session.id;
+    const key = `${sessionId}\u0000${workspaceRootFor(runtime)}`;
+    const existing = entries.get(key);
+    if (existing !== undefined) {
+      existing.current = runtime;
+      return existing;
+    }
+    // 先建可变对象，再让它自己的端口与复核对“当前调用”取值；不能复制后再改副本。
+    const entry: StageEntry = {
+      stage: undefined as unknown as ActorStage,
+      workspaceKey: workspaceRootFor(runtime),
+      current: runtime,
+      scenes: new Map(),
+    };
+    const native = options.createRuntime === undefined
+      ? createNativeActorRuntime({
+        ctx: options.ctx,
+        agent: runtime.agent,
+        actorPreset: options.actorPreset,
+        ensurePreset: options.ensurePreset,
+        timeoutMs: options.timeoutMs,
+        ...(options.stageTrialOnly === true ? { actorBoundary: STAGE_ACTOR_BOUNDARY, actorOutputSchema: STAGE_ACTOR_OUTPUT_SCHEMA } : {}),
+      })
+      : options.createRuntime({
+        ctx: options.ctx,
+        agent: runtime.agent,
+        actorPreset: options.actorPreset,
+        ensurePreset: options.ensurePreset,
+        timeoutMs: options.timeoutMs,
+        ...(options.stageTrialOnly === true ? { actorBoundary: STAGE_ACTOR_BOUNDARY, actorOutputSchema: STAGE_ACTOR_OUTPUT_SCHEMA } : {}),
+      });
+    const deps: ActorStageDeps = {
+      runtime: native,
+      materials: options.materials ?? materialsFor(entry),
+      now: () => new Date().toISOString(),
+      maxConcurrent: options.maxConcurrent,
+      timeoutMs: options.timeoutMs,
+      maxBeats: options.maxBeats,
+      verifyScene: scene => verifySceneFor(entry, scene),
+      allowActionText: options.stageTrialOnly === true,
+      ...(options.stageTrialOnly === true && options.speechEvidence !== undefined ? { speechEvidence: options.speechEvidence } : {}),
+    };
+    entry.stage = new ActorStage(deps);
+    entries.set(key, entry);
+    return entry;
+  }
+
+  const baseActorToolDescription = '按需唤醒独立人物演员（需预设显式开启；默认不可用）。open 冻结本拍地点、在场者与逐人可感知片段；visibleTo 表示哪些其他在场者能察觉此人（不是此人看见谁），省略=默认可察觉、显式空数组=没人能察觉；把本人写进来只去掉这条冗余自指，不会扩大别人的可见范围。每拍最多唤醒人数以 open 返回的 limits.maxConcurrent 为准，超过会明确拒绝，不会悄悄删人。dispatch 只唤醒 feedback=now 的人，每人单独一次隔离子会话，交回一项发言/动作/另一种走法/沉默；select 由主写手选用，privateNote 只给写手；next 只把已选用且本人确实可感知的连续片段投给下一拍；withdraw 撤换整场。候选不是已发生，不写正文、审核、采用或正式索引。失败、超时、取消与沉默分开记录。跨会话续写接上一刻时：前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；不要把已经答过的旧话当新问题。不要从前章自动猜事实，也不要把全文塞给角色。';
+  const actorToolDescription = options.stageTrialOnly === true
+    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。'
+    : baseActorToolDescription;
+
+  const tool: DshToolDefinition = {
+    name: 'writing_actor_stage',
+    description: actorToolDescription,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: [...ACTIONS] },
+        continuationId: { type: 'string', description: 'open：已登记作品用本次 writing_begin 的续写任务' },
+        opening: { type: 'boolean', description: 'open：未登记首章传 true，使用独立临时身份；不能伪造已登记前章' },
+        projectDir: { type: 'string', description: '可选：作品目录；默认会话工作区' },
+        scene: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['location', 'participants'],
+          properties: {
+            location: { type: 'string', description: '这一拍的地点' },
+            viewpoint: { type: 'string', description: '可选：叙述视角' },
+            participants: {
+              type: 'array',
+              items: {
+                type: 'object', additionalProperties: false, required: ['holder', 'feedback'],
+                properties: {
+                  holder: { type: 'string' },
+                  feedback: { type: 'string', enum: ['now', 'later', 'none'], description: 'now=这一拍要独立反应；later=在场且之后才反应；none=只在场' },
+                  position: { type: 'string', description: '本人当场的位置或正在做的事（可见事实，不是写手打算）' },
+                  visibleTo: { type: 'array', items: { type: 'string' }, description: '这个人的可察觉范围：哪些其他在场者能看见/听见此人（不是此人看见谁）。省略=在场者默认都能察觉；显式空数组=没人能察觉；把本人写进来会被当作冗余自指忽略（[本人] 等同 []），不会扩大别人的范围。名单外、重复或坏格式仍拒绝。' },
+                },
+              },
+            },
+            ...(options.stageTrialOnly === true ? {
+              reach: {
+                type: 'array', maxItems: 56,
+                description: '仅 open：本场有向物理上限白名单，每行明确发出者到接收者能否被看见/听见。缺省或 [] 沿用旧协议；有表时未列出的方向不能直接视听。表不发给演员，也不按表广播。',
+                items: {
+                  type: 'object', additionalProperties: false, required: ['from', 'to', 'sight', 'hearing'],
+                  properties: {
+                    from: { type: 'string', description: '发出者/被察觉者，必须在本场' },
+                    to: { type: 'string', description: '接收者，必须在本场且不同于 from' },
+                    sight: { type: 'boolean', description: '接收者能否直接看见发出者' },
+                    hearing: { type: 'string', enum: ['none', 'partial', 'clear'], description: '接收者能否听到发出者：none 不可闻；partial 只可闻非空真片段；clear 可闻整句' },
+                  },
+                },
+              },
+            } : {}),
+            perceptions: {
+              type: 'array',
+              items: {
+                type: 'object', additionalProperties: false, required: ['holder', 'channel', 'fragment', 'basis'],
+                properties: {
+                  holder: { type: 'string' },
+                  channel: { type: 'string', enum: ['saw', 'heard', 'half_heard', 'told', 'inferred'] },
+                  fragment: { type: 'string', description: '本人实际接触到的连续片段；只听见半句就只给半句' },
+                  basis: { type: 'string', description: '本人为什么能感知到' },
+                  ...(options.stageTrialOnly === true ? {
+                    recognizedFrom: { type: 'string', description: '明确当面认得谁在说/做时填本人认出的在场者；认不出就留空，basis 不传给演员。' },
+                    reheard: { type: 'boolean', description: '仅 open：本场确实又听见与本人旧闻相同的原话、来源不明时传 true，标为本场重听；默认不传/false。有在场说话人时按 heard 给 recognizedFrom，仍走原来源校验。' },
+                  } : {}),
+                },
+              },
+            },
+            unresolved: { type: 'array', items: { type: 'string' }, description: '主写手仍未决的事；只留写手一侧' },
+          },
+        },
+        sceneId: { type: 'string', description: 'open 返回的场景 ID' },
+        wake: { type: 'array', items: { type: 'string' }, description: '可选：本拍只唤醒这些人；不能超过 open 返回的 limits.maxConcurrent，超过会拒绝，不会自动删人' },
+        candidateIds: { type: 'array', items: { type: 'string' }, description: 'select：本拍候选 ID' },
+        views: {
+          type: 'array',
+          description: 'next：只转送已选用、本人确实可感知的片段',
+          items: {
+            type: 'object', additionalProperties: false, required: ['fromCandidateId', 'toHolder', 'fragment', 'basis'],
+            properties: {
+              fromCandidateId: { type: 'string' },
+              toHolder: { type: 'string', description: '实际听到/看见的人' },
+              fragment: { type: 'string', description: '这条候选里的连续片段' },
+              basis: { type: 'string', description: '为什么本人能感知到' },
+              channel: { type: 'string', enum: ['saw', 'heard', 'half_heard', 'told', 'inferred'] },
+              ...(options.stageTrialOnly === true ? {
+                recognizedFrom: { type: 'string', description: '明确当面认得谁在说/做时填本人认出的在场者；认不出就留空，basis 不传给演员。' },
+              } : {}),
+            },
+          },
+        },
+        ...(options.stageTrialOnly === true ? {
+          spokenCuts: {
+            type: 'array', maxItems: 8,
+            description: '仅 next：本人真正没说完时的发言裁切；可选，空或缺省不裁。只限本拍已选用且实际转送的 speak 发言；spoken 必须是该发言的非空逐字严格前缀，不是视图片段。所有接收者与本人后续 ownOutward 都以该前缀为界。',
+            items: {
+              type: 'object', additionalProperties: false, required: ['fromCandidateId', 'spoken'],
+              properties: {
+                fromCandidateId: { type: 'string', description: '本拍已选用的候选' },
+                spoken: { type: 'string', description: '本人实际说出口的非空严格前缀；未说的尾巴不能透传' },
+              },
+            },
+          },
+        } : {}),
+      },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => renderActorStage(value),
+    },
+    async execute(args, exec: DshToolRunContext) {
+      const parsed = argsRecord(args);
+      const action = requiredString(parsed, 'action');
+      if (!ACTIONS.includes(action as typeof ACTIONS[number])) throw new ToolArgsError('action 必须是 open/dispatch/select/next/withdraw/evidence');
+      const runtime = requireRuntime(options.ctx, exec);
+      const entry = entryFor(runtime);
+      if (action === 'open') {
+        const continuationId = optionalString(parsed, 'continuationId');
+        const projectDir = optionalString(parsed, 'projectDir');
+        const opening = parsed.opening === true;
+        if (continuationId === undefined && !opening) {
+          throw new ToolArgsError('已登记作品要传 continuationId；未登记首章传 opening:true');
+        }
+        if (continuationId !== undefined && opening) throw new ToolArgsError('opening 与 continuationId 只能二选一');
+        const service = createService(runtime, options.stageTrialOnly === true);
+        const callCtx = await callContext(runtime);
+        if (continuationId !== undefined) {
+          const bindGuard = await service.stageTrialBindActorGuard(callCtx, {
+            ...(projectDir === undefined ? {} : { projectDir }),
+            continuationId,
+          });
+          if (bindGuard !== null) return toJson({ action: 'open', ...bindGuard });
+        }
+        let identity: Parameters<ActorStage['open']>[0];
+        if (continuationId !== undefined) {
+          const status = await service.status(callCtx, {
+            ...(projectDir === undefined ? {} : { projectDir }), continuationId,
+          });
+          if (status.ok !== true) throw new ToolArgsError(`读不到这个续写任务：${status.message}`);
+          const checked = checkContinuation(status, { continuationId });
+          if (checked.ok !== true) throw new ToolArgsError(checked.message);
+          if (status.ok !== true || status.kind !== 'continuation') throw new ToolArgsError('不是续写任务状态');
+          if (options.stageTrialOnly === true) {
+            const handoff = await service.verifyStageHandoff(callCtx, {
+              ...(projectDir === undefined ? {} : { projectDir }),
+              continuationId,
+            });
+            if (handoff.ok !== true) return toJson({ action: 'open', ...handoff });
+          }
+          identity = {
+            sessionId: runtime.agent.session.id,
+            workspaceKey: callCtx.workspace.rootDisplay,
+            registered: true,
+            opening: false,
+            projectId: status.continuation.projectId,
+            branchId: status.continuation.branchId,
+            continuationId,
+            predecessor: {
+              chapterId: status.continuation.predecessor.chapterId,
+              revisionId: status.continuation.predecessor.revisionId,
+              order: status.continuation.predecessor.order,
+            },
+          };
+        } else {
+          const openingCheck = await verifyOpeningTarget(service, callCtx, projectDir);
+          if (!openingCheck.ok) return toJson({ action: 'open', ...openingCheck });
+          identity = {
+            sessionId: runtime.agent.session.id,
+            workspaceKey: callCtx.workspace.rootDisplay,
+            registered: false,
+            opening: true,
+          };
+        }
+        const sceneRaw = parsed.scene;
+        if (typeof sceneRaw !== 'object' || sceneRaw === null || Array.isArray(sceneRaw)) throw new ToolArgsError('scene 必须是对象');
+        const scene = sceneRaw as Record<string, unknown>;
+        const participants = optionalArray(scene, 'participants').map((item, index) => {
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) throw new ToolArgsError(`participants[${String(index)}] 必须是对象`);
+          const row = item as Record<string, unknown>;
+          const explicitVisibleTo = Object.hasOwn(row, 'visibleTo') ? row.visibleTo : undefined;
+          if (explicitVisibleTo !== undefined) {
+            if (!Array.isArray(explicitVisibleTo) || explicitVisibleTo.length > 8
+              || !explicitVisibleTo.every(name => typeof name === 'string' && name.trim().length > 0)) {
+              throw new ToolArgsError('participants[].visibleTo 必须是非空人物姓名数组；空数组表示谁都看不见');
+            }
+          }
+          return {
+            holder: requiredString(row, 'holder'),
+            feedback: requiredString(row, 'feedback') as StageParticipant['feedback'],
+            ...(optionalString(row, 'position') === undefined ? {} : { position: optionalString(row, 'position') as string }),
+            ...(explicitVisibleTo === undefined ? {} : { visibleTo: [...explicitVisibleTo] as string[] }),
+          };
+        });
+        const perceptions = optionalArray(scene, 'perceptions').map((item, index) => {
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) throw new ToolArgsError(`perceptions[${String(index)}] 必须是对象`);
+          const row = item as Record<string, unknown>;
+          const recognizedFrom = recognizedFromArg(row);
+          const reheard = reheardArg(row);
+          return {
+            holder: requiredString(row, 'holder'),
+            channel: requiredString(row, 'channel'),
+            fragment: requiredString(row, 'fragment'),
+            basis: requiredString(row, 'basis'),
+            ...(recognizedFrom === undefined ? {} : { recognizedFrom }),
+            ...(reheard === undefined ? {} : { reheard }),
+          };
+        });
+        const reach = reachArg(scene);
+        const priorByHolder = new Map<string, readonly ActorPriorHeard[]>();
+        if (options.stageTrialOnly === true && continuationId !== undefined) {
+          for (const participant of participants) {
+            const prior = await service.queryStagePriorHeard(callCtx, {
+              ...(projectDir === undefined ? {} : { projectDir }),
+              continuationId,
+              actor: participant.holder,
+            });
+            if (prior.ok !== true) return toJson({ action: 'open', ...prior });
+            if (prior.priorHeard.some(item => item.channel === 'half_heard'
+              && participant.position !== undefined
+              && (hasLongHalfFragment(item.fragment)
+                ? participant.position.includes(item.fragment)
+                : containsStandaloneTerm(participant.position, item.fragment)))) {
+              return toJson({ action: 'open', ok: false, code: 'stage_prior_heard_overlap', message: priorHeardOverlap });
+            }
+            if (prior.priorHeard.length > 0) priorByHolder.set(participant.holder, prior.priorHeard);
+          }
+          for (const perception of perceptions) {
+            const prior = priorByHolder.get(perception.holder);
+            if (prior === undefined) continue;
+            // 原有完整旧闻沿用相等判定；半句按长度和渠道比对，尾巴只按同事件完整 heard 可核对的未见片段检查。
+            const overlaps = prior.some(item => {
+              if (item.channel !== 'half_heard') {
+                return perception.channel === 'heard' && perception.fragment === item.fragment;
+              }
+              const long = hasLongHalfFragment(item.fragment);
+              const halfHit = perception.channel === 'saw'
+                ? long && perception.fragment.includes(item.fragment)
+                : perception.channel === 'heard' || perception.channel === 'half_heard'
+                  ? perception.fragment.includes(item.fragment)
+                  : long
+                    ? perception.fragment.includes(item.fragment)
+                    : perception.fragment === item.fragment;
+              const tailHit = stageHandoffUnseenParts(item).some(part => perception.fragment.includes(part));
+              return halfHit || tailHit;
+            });
+            if (!overlaps) continue;
+            // 本场真正重新听清：继续由 open 校验当场来源和重听标记，旧条目不动。
+            if (perception.channel === 'heard' && (perception.recognizedFrom !== undefined || perception.reheard === true)) continue;
+            return toJson({ action: 'open', ok: false, code: 'stage_prior_heard_overlap', message: priorHeardOverlap });
+          }
+        }
+        const opened = entry.stage.open(identity, {
+          location: requiredString(scene, 'location'),
+          ...(optionalString(scene, 'viewpoint') === undefined ? {} : { viewpoint: optionalString(scene, 'viewpoint') as string }),
+          participants,
+          ...(reach === undefined ? {} : { reach }),
+          ...(perceptions.length === 0 ? {} : { perceptions }),
+          ...(optionalStringArray(scene, 'unresolved').length === 0 ? {} : { unresolved: optionalStringArray(scene, 'unresolved') }),
+        } as Parameters<ActorStage['open']>[1]);
+        if (opened.ok === true) entry.scenes.set(opened.scene.sceneId, { projectDir });
+        if (opened.ok === true && priorByHolder.size > 0) {
+          return toJson({ ...opened, priorHeardNote });
+        }
+        return toJson(opened);
+      }
+      const sceneId = requiredString(parsed, 'sceneId');
+      if (action === 'dispatch') {
+        const wake = optionalStringArray(parsed, 'wake');
+        return toJson(await entry.stage.dispatch(runtime.agent.session.id, sceneId, wake.length === 0 ? undefined : wake));
+      }
+      if (action === 'select') {
+        const ids = optionalStringArray(parsed, 'candidateIds');
+        return toJson(await entry.stage.select(runtime.agent.session.id, sceneId, ids));
+      }
+      if (action === 'next') {
+        const views = optionalArray(parsed, 'views').map((item, index) => {
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) throw new ToolArgsError(`views[${String(index)}] 必须是对象`);
+          const row = item as Record<string, unknown>;
+          const recognizedFrom = recognizedFromArg(row);
+          return {
+            fromCandidateId: requiredString(row, 'fromCandidateId'),
+            toHolder: requiredString(row, 'toHolder'),
+            fragment: requiredString(row, 'fragment'),
+            basis: requiredString(row, 'basis'),
+            ...(optionalString(row, 'channel') === undefined ? {} : { channel: optionalString(row, 'channel') as 'saw' | 'heard' | 'half_heard' | 'told' | 'inferred' }),
+            ...(recognizedFrom === undefined ? {} : { recognizedFrom }),
+          };
+        });
+        const wake = optionalStringArray(parsed, 'wake');
+        const spokenCuts = spokenCutsArg(parsed);
+        return toJson(await entry.stage.next(
+          runtime.agent.session.id, sceneId, views,
+          wake.length === 0 ? undefined : wake,
+          spokenCuts,
+        ));
+      }
+      if (action === 'withdraw') {
+        return toJson(await entry.stage.withdraw(runtime.agent.session.id, sceneId));
+      }
+      return toJson(await entry.stage.evidence(runtime.agent.session.id, sceneId));
+    },
+    presentCall: args => genericCard('独立人物演员（候选，不写正式记录）', args),
+  };
+
+  return {
+    tool,
+    dispose() {
+      for (const entry of entries.values()) entry.stage.dispose();
+      entries.clear();
+    },
+  };
+}
