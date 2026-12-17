@@ -6,7 +6,8 @@
  */
 
 import { ActorStage } from '../../application/actor-stage.js';
-import type { ActorMaterialPort, ActorStageDeps } from '../../application/actor-stage.js';
+import type { ActorMaterialPort, ActorStageDeps, StageActionScope } from '../../application/actor-stage.js';
+import type { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
 import { stageHandoffUnseenParts } from '../../domain/stage-handoff.js';
 import type { ActorKnowledgeInput, ActorPerception, ActorPriorHeard, ActorPriorSaid, ActorRelationshipInput } from '../../domain/actor-context.js';
@@ -17,6 +18,7 @@ import type { CallContext } from '../../application/ports.js';
 import type { RelationshipQueryResult, ActorKnowledgeQueryResult, KnowledgeQueryResult, StatusResult, WritingService } from '../../application/writing-service.js';
 import { checkContinuation } from './continuation-check.js';
 import { renderActionReceipt } from './action-receipt-hint.js';
+import { renderActionChoices } from './action-retention.js';
 import { createNativeActorRuntime, STAGE_ACTOR_OUTPUT_SCHEMA } from './actor-runtime.js';
 import { mapSelectedActorKnowledge, selectActorKnowledge } from './actor-knowledge-selection.js';
 import type { DshContentBlock, DshHostContext, DshJsonValue, DshToolDefinition, DshToolRunContext } from './dsh-types.js';
@@ -51,6 +53,8 @@ export interface ActorToolOptions {
   readonly stageTrialOnly?: boolean;
   /** 仅 stage 试读：与本插件 writing_draft 共用的内存说听证据。 */
   readonly speechEvidence?: import('../../application/stage-speech.js').StageSpeechEvidence;
+  /** 仅 stage 试读：与 writing_review 共用的内存动作引用登记器；旧构造不注入时不生成引用。 */
+  readonly actionEvidence?: StageActionEvidence;
   /** 测试夹具可注入确定性材料；生产入口不传，仍走真实写作用例。 */
   readonly materials?: ActorMaterialPort;
   /**
@@ -290,6 +294,14 @@ function renderActorStage(value: DshJsonValue, stageTrialOnly: boolean): DshCont
       hint = undefined;
     }
     if (hint !== undefined && hint.length > 0) lines.push('', hint);
+    // 0.2.46：只有本次 next 带合格 actionChoices 才追加“本版可选动作”；旧段逐字保留。
+    let choicesHint: string | undefined;
+    try {
+      choicesHint = renderActionChoices(result);
+    } catch {
+      choicesHint = undefined;
+    }
+    if (choicesHint !== undefined && choicesHint.length > 0) lines.push('', choicesHint);
   }
   return renderLines(lines);
 }
@@ -737,6 +749,32 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
     return runtime.workingDirectory.get(runtime.agent.session) || runtime.agent.session.header?.cwd || '';
   }
 
+  /**
+   * 动作取舍作用域：只给已登记、非首章、非绑定试读的普通续写场；项目目录取本场开场时
+   * 已核并缓存的正规路径，不用本次调用的可变 args 替代。
+   */
+  function actionScopeFor(entry: StageEntry, scene: StageScene): StageActionScope | undefined {
+    if (!scene.registered || scene.opening || scene.withdrawn) return undefined;
+    if (scene.kind !== undefined || scene.trialBinding !== undefined) return undefined;
+    const projectDir = entry.scenes.get(scene.sceneId)?.projectDir;
+    if (projectDir === undefined) return undefined;
+    if (scene.projectId === undefined || scene.branchId === undefined || scene.continuationId === undefined
+      || scene.predecessor === undefined) return undefined;
+    return {
+      workspaceKey: scene.workspaceKey,
+      sessionId: scene.sessionId,
+      projectId: scene.projectId,
+      branchId: scene.branchId,
+      continuationId: scene.continuationId,
+      predecessor: {
+        chapterId: scene.predecessor.chapterId,
+        revisionId: scene.predecessor.revisionId,
+        order: scene.predecessor.order,
+      },
+      projectDir,
+    };
+  }
+
   function entryFor(runtime: ToolRuntime): StageEntry {
     const sessionId = runtime.agent.session.id;
     const key = `${sessionId}\u0000${workspaceRootFor(runtime)}`;
@@ -800,6 +838,9 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
       allowActionText: options.stageTrialOnly === true,
       ...(options.stageTrialOnly === true ? { stageActionReceipt: true } : {}),
       ...(options.stageTrialOnly === true && options.speechEvidence !== undefined ? { speechEvidence: options.speechEvidence } : {}),
+      ...(options.stageTrialOnly === true && options.actionEvidence !== undefined
+        ? { actionEvidence: options.actionEvidence, actionScopeOf: (scene: StageScene) => actionScopeFor(entry, scene) }
+        : {}),
     };
     entry.stage = new ActorStage(deps);
     entries.set(key, entry);
@@ -808,7 +849,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
 
   const baseActorToolDescription = '按需唤醒独立人物演员（需预设显式开启；默认不可用）。open 冻结本拍地点、在场者与逐人可感知片段；visibleTo 表示哪些其他在场者能察觉此人（不是此人看见谁），省略=默认可察觉、显式空数组=没人能察觉；把本人写进来只去掉这条冗余自指，不会扩大别人的可见范围。每拍最多唤醒人数以 open 返回的 limits.maxConcurrent 为准，超过会明确拒绝，不会悄悄删人。dispatch 只唤醒 feedback=now 的人，每人单独一次隔离子会话，交回一项发言/动作/另一种走法/沉默；select 由主写手选用，privateNote 只给写手；next 只把已选用且本人确实可感知的连续片段投给下一拍；withdraw 撤换整场。候选不是已发生，不写正文、审核、采用或正式索引。失败、超时、取消与沉默分开记录。跨会话续写接上一刻时：前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；不要把已经答过的旧话当新问题。不要从前章自动猜事实，也不要把全文塞给角色。';
   const actorToolDescription = options.stageTrialOnly === true
-    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。仅本模式的 open 另可传 trialTaskId 打开绑定试读首拍：只读取该绑定选中版按人投递的旧说听，与 opening、continuationId 互斥；本场只出一拍候选，select/next/evidence 明确拒绝，不产生 speechRef，也不回传旧材料或完整请求。'
+    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。next 结果若带 actionChoices，是主写手可在同稿 writing_review.actionRetentions 里按引用选择的动作与已核所见；引用只给主写手，不投给演员，不代表动作完成、入稿或人物记得。仅本模式的 open 另可传 trialTaskId 打开绑定试读首拍：只读取该绑定选中版按人投递的旧说听，与 opening、continuationId 互斥；本场只出一拍候选，select/next/evidence 明确拒绝，不产生 speechRef，也不回传旧材料或完整请求。'
     : baseActorToolDescription;
 
   const tool: DshToolDefinition = {
@@ -982,6 +1023,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
           if (bindGuard !== null) return toJson({ action: 'open', ...bindGuard });
         }
         let identity: Parameters<ActorStage['open']>[0];
+        let sceneProjectDir = projectDir;
         if (continuationId !== undefined) {
           const status = await service.status(callCtx, {
             ...(projectDir === undefined ? {} : { projectDir }), continuationId,
@@ -990,6 +1032,8 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
           const checked = checkContinuation(status, { continuationId });
           if (checked.ok !== true) throw new ToolArgsError(checked.message);
           if (status.ok !== true || status.kind !== 'continuation') throw new ToolArgsError('不是续写任务状态');
+          // 本场动作引用的作用域用本次已核的正规项目目录，之后不随当次 args 改变。
+          sceneProjectDir = status.projectDir;
           if (options.stageTrialOnly === true) {
             const handoff = await service.verifyStageHandoff(callCtx, {
               ...(projectDir === undefined ? {} : { projectDir }),
@@ -1107,7 +1151,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
           ...(perceptions.length === 0 ? {} : { perceptions }),
           ...(optionalStringArray(scene, 'unresolved').length === 0 ? {} : { unresolved: optionalStringArray(scene, 'unresolved') }),
         } as Parameters<ActorStage['open']>[1]);
-        if (opened.ok === true) entry.scenes.set(opened.scene.sceneId, { projectDir });
+        if (opened.ok === true) entry.scenes.set(opened.scene.sceneId, { projectDir: sceneProjectDir });
         if (opened.ok === true && priorByHolder.size > 0) {
           return toJson({ ...opened, priorHeardNote });
         }

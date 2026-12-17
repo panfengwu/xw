@@ -1,5 +1,17 @@
 import type { UnregisteredWriteRequest } from './ports.js';
+import type { StageActionEvidence } from './stage-action-evidence.js';
 import type { StageSpeechEvidence, StageSpeechResolvedItem, StageSpeechRetentionInput, StageSpeechScope } from './stage-speech.js';
+import {
+  actionRetentionScopeOf,
+  parseActionRetentionsForService,
+  parseTrialActions,
+  projectTrialActions,
+  readReviewTrialActions,
+  readStoredTrialActions,
+  sameVersionTrialActionsConflict,
+  trialActionsSha256Payload,
+} from './trial-action-retention.js';
+import type { ActionRetentionPick } from './trial-action-retention.js';
 import {
   parseStageTrialSpeechDraft,
   parseStageTrialSpeechVersionRecord,
@@ -323,6 +335,31 @@ function stageTrialActorSpeechSourceFailure(code: string): Failure {
   }
 }
 
+/** 绑定版动作冷读的来源失败：只投影固定码与固定短句，不带路径、上游异常、引用或原文。 */
+function stageTrialActorActionsSourceFailure(code: string): Failure {
+  switch (code) {
+    case 'stage_trial_bind_not_found':
+      return failure('stage_trial_bind_not_found', '没有可读取的试读绑定任务');
+    case 'stage_trial_bind_invalid':
+      return failure('stage_trial_bind_invalid', '试读绑定或来源记录无效；未交出动作记录');
+    case 'stage_trial_bind_stale':
+      return failure('stage_trial_bind_stale', '试读绑定来源当前不可用或已变化；未交出动作记录');
+    case 'stage_trial_bind_snapshot_mismatch':
+      return failure('stage_trial_bind_snapshot_mismatch', '试读绑定原文快照不一致；未交出动作记录');
+    case 'stage_trial_bind_action_invalid':
+      return failure('stage_trial_bind_action_invalid', '试读绑定动作身份无效；未交出动作记录');
+    case 'stage_trial_bind_io':
+      return failure('stage_trial_bind_io', '读取试读绑定或来源失败；未交出动作记录');
+    default:
+      return failure('stage_trial_actor_actions_source_unavailable', '绑定版动作来源当前不可读取；未交出动作记录');
+  }
+}
+
+/** 动作冷读的私有失败：只含固定 code 与固定短句。 */
+function stageTrialActorActionsInvalid(): Failure {
+  return failure('stage_trial_actor_actions_invalid', '绑定版按动作读取需要任务号、精确角色名和可选项目目录；未交出动作记录');
+}
+
 function countStringId(items: readonly unknown[], key: string, id: string): number {
   let count = 0;
   for (const item of items) {
@@ -406,12 +443,34 @@ export type StageTrialActorSpeechReadResult = ({
     readonly legacyPriorHeard: StageTrialLegacyPriorHeardCheck;
   };
 }) | Failure;
+/** 绑定版按人读取动作/所见的内部只读输入；不是模型工具。 */
+export interface StageTrialActorActionsInput extends ProjectInput {
+  readonly trialTaskId: string;
+  readonly actor: string;
+}
+
+/** 绑定版按人读取动作/所见的成功结果：只给本人保留的动作全文与本人实际看见的片段。 */
+export type StageTrialActorActionsReadResult = {
+  readonly ok: true;
+  readonly action: 'read-trial-actor-actions';
+  readonly readOnly: true;
+  readonly trialTaskId: string;
+  readonly actor: string;
+  readonly experiencesReady: false;
+  readonly actionsPinnedAtBind: false;
+  readonly actionStatus: 'unknown' | 'recorded';
+  readonly did: readonly { readonly text: string }[];
+  readonly saw: readonly { readonly fragment: string; readonly recognizedFrom?: string }[];
+} | Failure;
+
 export interface ReviewInput extends DraftInput {
   readonly verdict: 'pass' | 'blocked';
   readonly summary: string;
   readonly findings: readonly ReviewFinding[];
   /** 仅 stage 试读：可选的一段唯一连续原文；普通/正式模式出现此键也明确拒绝。 */
   readonly trialInflight?: string;
+  /** 仅 stage 试读同稿审核：显式选择本版保留的动作与已核所见；普通/正式模式出现此键也明确拒绝。 */
+  readonly actionRetentions?: readonly ActionRetentionPick[];
 }
 export interface PreviewInput extends DraftInput {
   /** 正式卡片采用：预览时冻结实际章名与故事记录变更。 */
@@ -2045,6 +2104,8 @@ export class WritingService {
       readonly stageTrialOnly?: boolean;
       /** 仅 stage 试读：与 actor 工具共用的本场内存证据；不写工作记录。 */
       readonly stageSpeech?: StageSpeechEvidence;
+      /** 仅 stage 试读：与 actor 工具共用的内存动作引用登记器；不写盘。 */
+      readonly stageActions?: StageActionEvidence;
     } = {},
   ) {}
 
@@ -2851,6 +2912,68 @@ export class WritingService {
   }
 
   /**
+   * 0.2.46 绑定版按人只读动作：只凭绑定任务号和精确角色名，从同一次复核过的源 work 取出
+   * 该版主笔明确保留的本人动作与本人实际看见的片段。不是模型工具，不建场、不调用演员，
+   * 不要求该版有说听；单侧缺失、坏结构、校验错或同版卡冲突都明确失败，不降级成无项。
+   */
+  async readStageTrialActorActions(
+    ctx: CallContext,
+    input: StageTrialActorActionsInput,
+  ): Promise<StageTrialActorActionsReadResult> {
+    const request = objectRecord(input);
+    if (request === undefined) return stageTrialActorActionsInvalid();
+    if (Object.keys(request).some(key => key !== 'trialTaskId' && key !== 'actor' && key !== 'projectDir')) {
+      return failure('stage_trial_actor_actions_invalid', '绑定版按动作读取只接受任务号、角色名与可选项目目录；不接受来源、版号、卡号、原文、引用或确认字段');
+    }
+    if (this.options.stageTrialOnly !== true) {
+      return failure('stage_trial_actor_actions_unavailable', '绑定版按动作读取只用于 stage 试读内部读取；未交出动作记录');
+    }
+    if (typeof request.projectDir !== 'undefined' && typeof request.projectDir !== 'string') {
+      return failure('stage_trial_actor_actions_invalid', '绑定版按动作读取的项目目录字段必须是字符串');
+    }
+    if (typeof request.trialTaskId !== 'string' || !STAGE_TRIAL_BIND_ID_PATTERN.test(request.trialTaskId)) {
+      return failure('stage_trial_actor_actions_invalid', '绑定版按动作读取需要合法的试读绑定任务号');
+    }
+    const actorRaw = request.actor;
+    if (typeof actorRaw !== 'string' || actorRaw.length === 0 || actorRaw.length > 80
+      || actorRaw.trim() !== actorRaw || /[\p{Cc}\u2028\u2029]/u.test(actorRaw)) {
+      return failure('stage_trial_actor_actions_invalid', '需要且只能按一个明确角色名读取；不会模糊匹配、补名或裁剪姓名');
+    }
+    const actor = actorRaw;
+    const projectDirResult = this.normalizeProjectDir(request.projectDir);
+    if (isFailure(projectDirResult)) {
+      return failure('stage_trial_actor_actions_invalid', '项目目录不合法；未交出动作记录');
+    }
+    const projectDir = projectDirResult.dir;
+    try {
+      const loaded = await this.loadStageTrialBindRecord(ctx.workspace, projectDir, request.trialTaskId);
+      if (loaded.kind === 'missing') return stageTrialActorActionsSourceFailure('stage_trial_bind_not_found');
+      if (loaded.kind === 'failure') return stageTrialActorActionsSourceFailure(loaded.failure.code);
+      const checked = await this.checkStageTrialBindSource(ctx, projectDir, loaded.record);
+      if (isFailure(checked)) return stageTrialActorActionsSourceFailure(checked.code);
+      // 直接用同一次 checked 留下的 sourceWork 与选中卡/审核，不再按任务号重读源文件。
+      const actions = await this.readTrialActionsForBind(checked, actor);
+      if (isFailure(actions)) {
+        return failure(actions.code, actions.message);
+      }
+      return {
+        ok: true,
+        action: 'read-trial-actor-actions',
+        readOnly: true,
+        trialTaskId: loaded.record.trialTaskId,
+        actor,
+        experiencesReady: false,
+        actionsPinnedAtBind: false,
+        actionStatus: actions.actionStatus,
+        did: actions.did,
+        saw: actions.saw,
+      };
+    } catch {
+      return failure('stage_trial_actor_actions_source_unavailable', '读取绑定版动作记录失败；未交出动作');
+    }
+  }
+
+  /**
    * 0.2.42 绑定试读首拍：一次读取绑定与来源 work，复核同一版后生成整场共用的逐人只读快照。
    * 不按人重复读盘，不调用旧按人入口，不写文件、不改绑定格式。
    */
@@ -3471,6 +3594,74 @@ export class WritingService {
       }
     }
     return false;
+  }
+
+  /**
+   * 重新出同版卡前的动作摘要冲突检查；与在途原文同口径：同版旧卡缺字段而当前有正选、
+   * 摘要不同或错位都视为已知冲突，不能靠再发卡洗白。
+   */
+  private trialActionsCardConflict(
+    previews: readonly PreviewRecord[],
+    versionId: string,
+    expectedSha256: string | undefined,
+  ): boolean {
+    return sameVersionTrialActionsConflict(previews, versionId, expectedSha256);
+  }
+
+  /**
+   * 从同一次已核绑定读取中解析本版动作：直接用 checked 留下的 sourceWork 记录与选中卡/审核，
+   * 不重读源工作文件；分别报告缺省、单侧缺失、坏结构、摘要不符与同版卡冲突，坏记录不降级成无项。
+   */
+  private async readTrialActionsForBind(
+    checked: PreparedStageTrialBindSource,
+    actor: string,
+  ): Promise<
+    | {
+      readonly ok: true;
+      readonly actionStatus: 'unknown' | 'recorded';
+      readonly did: readonly { readonly text: string }[];
+      readonly saw: readonly { readonly fragment: string; readonly recognizedFrom?: string }[];
+    }
+    | Failure
+  > {
+    const record = checked.sourceWork.record;
+    const source = checked.prepared.source;
+    // 选中稿、审核、卡必须在该次记录里唯一；基础复核已校验，这里再作同口径兜底。
+    if (countStringId(record.drafts, 'draftId', source.draftId) !== 1
+      || countStringId(record.reviews, 'reviewId', source.reviewId) !== 1
+      || countStringId(record.previews, 'previewId', source.previewId) !== 1) {
+      return failure('stage_trial_actor_actions_card_conflict', '选中稿、审核或试读卡不能唯一定位；未交出动作记录');
+    }
+    const state = readStoredTrialActions(checked.prepared.review, checked.prepared.preview);
+    if (state.kind === 'partial') {
+      return failure('stage_trial_actor_actions_partial', '选中审核与试读卡的动作记录一侧缺失；未把它当作没有记录，未交出动作');
+    }
+    if (state.kind === 'invalid') {
+      return failure('stage_trial_actor_actions_invalid', '选中审核或试读卡的动作记录结构无效；未交出动作');
+    }
+    if (state.kind === 'unknown') {
+      if (this.trialActionsCardConflict(record.previews, source.versionId, undefined)) {
+        return failure('stage_trial_actor_actions_card_conflict', '同版试读卡的动作摘要存在冲突；未交出动作');
+      }
+      return { ok: true, actionStatus: 'unknown', did: [], saw: [] };
+    }
+    const expected = await this.ports.hasher.sha256(trialActionsSha256Payload(source.versionId, state.record));
+    if (state.sha256 !== expected) {
+      return failure('stage_trial_actor_actions_checksum_mismatch', '试读卡的动作摘要与选中审核不一致；未交出动作');
+    }
+    if (this.trialActionsCardConflict(record.previews, source.versionId, expected)) {
+      return failure('stage_trial_actor_actions_card_conflict', '同版试读卡的动作摘要存在冲突；未交出动作');
+    }
+    const projection = projectTrialActions(state.record, actor);
+    return {
+      ok: true,
+      actionStatus: 'recorded',
+      did: projection.did.map(item => ({ text: item.text })),
+      saw: projection.saw.map(item => ({
+        fragment: item.fragment,
+        ...(item.recognizedFrom === undefined ? {} : { recognizedFrom: item.recognizedFrom }),
+      })),
+    };
   }
 
   private async validateStageTrialPreview(
@@ -6081,6 +6272,22 @@ export class WritingService {
     if (this.options.stageTrialOnly !== true && Object.hasOwn(input, 'trialInflight')) {
       return failure('trial_inflight_not_allowed', '普通/正式模式不接受 trialInflight；试读在途原文只在 stage 试读审核可用，未写审核。');
     }
+    // 0.2.46：普通/正式模式显式出现动作取舍字段即拒绝（含空值）；stage 侧先校验并复制再等待。
+    if (this.options.stageTrialOnly !== true && Object.hasOwn(input, 'actionRetentions')) {
+      return failure('stage_trial_actions_not_allowed', '普通/正式模式不接受 actionRetentions；动作取舍只在 stage 试读同稿审核可用，未写审核。');
+    }
+    let actionPicks: readonly ActionRetentionPick[] | undefined;
+    const rawActionRetentions: unknown = Object.hasOwn(input, 'actionRetentions') ? input.actionRetentions : undefined;
+    if (rawActionRetentions !== undefined) {
+      const parsedPicks = parseActionRetentionsForService(rawActionRetentions);
+      if (parsedPicks === undefined) {
+        return failure('stage_trial_actions_invalid', 'actionRetentions 必须是 0–8 条只含 actionRef 与 sawRefs 的合法引用；不接受正文、姓名、序号、哈希或确认字段；未写审核。');
+      }
+      actionPicks = parsedPicks;
+    }
+    if (actionPicks !== undefined && actionPicks.length > 0 && this.options.stageActions === undefined) {
+      return failure('stage_trial_actions_unavailable', '当前任务没有可引用动作取舍的登记器；请省略 actionRetentions，未写审核。');
+    }
     const projectDirResult = this.normalizeProjectDir(input.projectDir);
     if (isFailure(projectDirResult)) return projectDirResult;
     const projectDir = projectDirResult.dir;
@@ -6121,6 +6328,30 @@ export class WritingService {
         ...(trialInflightInput === undefined ? {} : { trialInflight: trialInflightInput as string }),
       });
       if (!validation.ok) return failure(validation.code, validation.message);
+      // 动作取舍：所有异步检查已完成；在写入审核前同步解析整批有效引用，随后与审核一次写入。
+      let trialActionsRecord: ReturnType<typeof parseTrialActions> | undefined;
+      if (actionPicks !== undefined && actionPicks.length > 0) {
+        if (segmentDraft !== undefined) {
+          return failure('stage_trial_actions_not_allowed', '分段/组稿不适用动作取舍；本次未写审核。');
+        }
+        if (validation.verdict !== 'pass' || validation.findings.some(finding => finding.severity === 'blocking')) {
+          return failure('stage_trial_actions_not_passing', '动作取舍只能附在同版通过且无阻断的审核；本次未写审核。');
+        }
+        const stageActions = this.options.stageActions;
+        if (this.options.stageTrialOnly !== true || stageActions === undefined) {
+          return failure('stage_trial_actions_unavailable', '当前任务没有可引用动作取舍的登记器；未写审核。');
+        }
+        const scope = actionRetentionScopeOf(ctx, work.record, projectDir);
+        const resolved = stageActions.resolve(scope, actionPicks);
+        if (resolved === undefined) {
+          return failure('stage_trial_actions_invalid', '动作取舍引用与当前任务、版本或有效登记记录不符（或已失效）；整批未采用，未写审核。');
+        }
+        const checkedRecord = parseTrialActions(resolved);
+        if (checkedRecord === undefined) {
+          return failure('stage_trial_actions_invalid', '动作取舍登记结果无法通过结构校验；整批未采用，未写审核。');
+        }
+        trialActionsRecord = checkedRecord;
+      }
       const review: ReviewRecord = {
         reviewId: this.ports.ids.next('review'),
         draftId: selected.draft.draftId,
@@ -6130,6 +6361,7 @@ export class WritingService {
         findings: validation.findings,
         reviewedAt: this.ports.clock.nowIso(),
         ...(validation.trialInflight === undefined ? {} : { trialInflight: validation.trialInflight }),
+        ...(trialActionsRecord === undefined ? {} : { trialActions: trialActionsRecord }),
       };
       const updated: WorkRecord = { ...work.record, reviews: [...work.record.reviews, review] };
       const saved = await this.saveWork(ctx.workspace, projectDir, updated, work.version);
@@ -6537,6 +6769,7 @@ export class WritingService {
         : undefined;
       let trialVersionId: string | undefined;
       let trialInflightSha256: string | undefined;
+      let trialActionsSha256: string | undefined;
       if (trialIdentity !== undefined) {
         const markCheck = this.validateReviewTrialInflight(ready.draft.text, ready.review);
         if (isFailure(markCheck)) return markCheck;
@@ -6546,6 +6779,20 @@ export class WritingService {
           return failure(
             'trial_inflight_card_conflict',
             '同版已有试读卡与当前审核的在途原文标注校验不一致；不能借重新出同版卡把已知冲突洗成有效；本次未生成新卡，请先处理冲突或重新审核。',
+          );
+        }
+        // 0.2.46：只有选中审核带合法正选时才给本卡写动作摘要；同版旧卡与摘要冲突不得靠再发卡洗白。
+        const actionsCheck = readReviewTrialActions(ready.review);
+        if (actionsCheck.kind === 'invalid') {
+          return failure('stage_trial_actions_invalid', '选中审核的动作记录结构无效；不能生成试读卡，未写新卡。');
+        }
+        if (actionsCheck.kind === 'recorded') {
+          trialActionsSha256 = await this.ports.hasher.sha256(trialActionsSha256Payload(trialVersionId, actionsCheck.record));
+        }
+        if (this.trialActionsCardConflict(work.record.previews, trialVersionId, trialActionsSha256)) {
+          return failure(
+            'stage_trial_actions_card_conflict',
+            '同版已有试读卡的动作摘要与当前审核不一致；不能借重新出同版卡把已知冲突洗成有效；本次未生成新卡，请先处理冲突或重新审核。',
           );
         }
       }
@@ -6583,6 +6830,7 @@ export class WritingService {
         ...(plan === undefined ? {} : { plan }),
         ...(trialSource === undefined ? {} : { trialSource }),
         ...(trialInflightSha256 === undefined ? {} : { trialInflightSha256 }),
+        ...(trialActionsSha256 === undefined ? {} : { trialActionsSha256 }),
         ...(stageSpeech === undefined ? {} : { stageSpeech }),
       };
       const updated: WorkRecord = { ...work.record, previews: [...work.record.previews, preview] };
@@ -7206,7 +7454,7 @@ export function createWritingService(ports: {
   readonly clock: ClockPort;
   readonly ids: IdPort;
   readonly hasher: HasherPort;
-}, options: { readonly stageTrialOnly?: boolean; readonly stageSpeech?: StageSpeechEvidence } = {}): WritingService {
+}, options: { readonly stageTrialOnly?: boolean; readonly stageSpeech?: StageSpeechEvidence; readonly stageActions?: StageActionEvidence } = {}): WritingService {
   return new WritingService(ports, options);
 }
 

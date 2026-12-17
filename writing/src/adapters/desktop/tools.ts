@@ -6,6 +6,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import type { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import type { StageSpeechEvidence, StageSpeechRetentionInput } from '../../application/stage-speech.js';
 import type {
   AdoptInput,
@@ -66,6 +67,7 @@ import {
   TRIAL_INFLIGHT_MAX_LENGTH,
 } from '../../domain/continuation.js';
 import { createFormalAdoptKind, FORMAL_ACTION } from './formal-card.js';
+import { ACTION_RETENTIONS_SCHEMA, parseActionRetentions } from './action-retention.js';
 import { buildPreviewBasisCheck, renderPreviewBasisHint } from './preview-basis.js';
 import type { PreviewBasisCheck } from './preview-basis.js';
 import type { ReviewFinding } from '../../domain/continuation.js';
@@ -733,7 +735,7 @@ export function requireRuntime(ctx: DshHostContext, exec: DshToolRunContext): To
   };
 }
 
-export function createService(runtime: ToolRuntime, stageTrialOnly = false, stageSpeech?: StageSpeechEvidence): WritingService {
+export function createService(runtime: ToolRuntime, stageTrialOnly = false, stageSpeech?: StageSpeechEvidence, stageActions?: StageActionEvidence): WritingService {
   return new WritingService({
     author: new DshAuthorAuthority(runtime.ctx, runtime.agent),
     clock: { nowIso: () => new Date().toISOString() },
@@ -743,7 +745,7 @@ export function createService(runtime: ToolRuntime, stageTrialOnly = false, stag
         return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
       },
     },
-  }, { stageTrialOnly, ...(stageSpeech === undefined ? {} : { stageSpeech }) });
+  }, { stageTrialOnly, ...(stageSpeech === undefined ? {} : { stageSpeech }), ...(stageActions === undefined ? {} : { stageActions }) });
 }
 
 export async function callContext(runtime: ToolRuntime, gateUnregisteredWrites = false): Promise<CallContext> {
@@ -1680,7 +1682,7 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
   openingTrials?: OpeningTrials, hasOpeningPanel = false,
   readOnly?: { readonly characterProfiles?: boolean; readonly plotlineLedger?: boolean },
   stageTrialOnly = false, stageTrialRuntime?: StageTrialRuntime, hasStageTrialPanel = false,
-  stageSpeechEvidence?: StageSpeechEvidence, previewBasis = false): DshToolDefinition[] {
+  stageSpeechEvidence?: StageSpeechEvidence, previewBasis = false, stageActionEvidence?: StageActionEvidence): DshToolDefinition[] {
   // 只在插件入口显式传入 formalCard 且非探针/非 stage 时开启；旧调用与其他模式默认关。
   const basisHintEnabled = previewBasis && probeRuntime?.enabled === true;
   const segmentReads = new SegmentReadGrants(randomUUID);
@@ -2523,7 +2525,7 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
     name: 'writing_review',
     description: '对指定当前版本做同版审核。先把原稿当小说通读，再按作者习性复核。每条问题必须引用该版正文里的原句，程序会核对版本和引用是否原样存在；通过只代表无阻断，不代表故事已经写好或作者已采用。'
       + (stageTrialOnly
-        ? ' 仅 stage 试读：还可带可选字符串 trialInflight，摘一处本版收尾仍在发生、下一场可能略过的唯一连续原文；不是普通悬念、批注或结论，可省略；只在绑定开场提示主笔，不投演员。'
+        ? ' 仅 stage 试读：还可带可选字符串 trialInflight，摘一处本版收尾仍在发生、下一场可能略过的唯一连续原文；不是普通悬念、批注或结论，可省略；只在绑定开场提示主笔，不投演员。也可带可选 actionRetentions，按本次 writing_actor_stage 成功回包的“本版可选动作”短引用显式选择本版保留的动作与所见；sawRefs:[] 只留本人动作，省略或空数组不选、不自动记录；只作本版审核取舍，不投演员、不证明动作完成或人物记得。'
         : ''),
     parameters: {
       type: 'object',
@@ -2552,6 +2554,7 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
             type: 'string',
             description: '仅 stage 试读审核可选：若本版收尾有仍在发生、下一场可能略过的事，可摘一处唯一连续原文；不是普通悬念、批注或结论；可省略。程序核对原句与唯一位置，不判真假、时序、因果或结果；只在绑定开场提示主笔、不投演员。',
           },
+          actionRetentions: ACTION_RETENTIONS_SCHEMA,
         } : {}),
       },
       required: ['continuationId', 'draftId', 'verdict', 'summary', 'findings'],
@@ -2567,9 +2570,21 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
       if (!stageTrialOnly && Object.hasOwn(parsed, 'trialInflight')) {
         throw new ToolArgsError('普通/正式模式不接受 trialInflight；试读在途原文只在 stage 试读审核可用，未写审核。');
       }
+      // 0.2.46：动作取舍只在 stage 同稿审核注册；普通/正式模式出现该字段即拒绝，空值也不吞。
+      if (!stageTrialOnly && Object.hasOwn(parsed, 'actionRetentions')) {
+        throw new ToolArgsError('普通/正式模式不接受 actionRetentions；动作取舍只在 stage 试读同稿审核可用，未写审核。');
+      }
       const trialInflight = stageTrialOnly ? trialInflightArg(parsed) : undefined;
+      let actionRetentions: ReturnType<typeof parseActionRetentions> | undefined;
+      if (stageTrialOnly && Object.hasOwn(parsed, 'actionRetentions') && parsed.actionRetentions !== undefined) {
+        const parsedRetentions = parseActionRetentions(parsed.actionRetentions);
+        if (parsedRetentions === undefined) {
+          throw new ToolArgsError('actionRetentions 必须是 0–8 条只含 actionRef 与 sawRefs 的合法引用；不能自填正文、姓名、序号、哈希或确认字段');
+        }
+        actionRetentions = parsedRetentions;
+      }
       const runtime = requireRuntime(ctx, exec);
-      const service = createService(runtime, stageTrialOnly);
+      const service = createService(runtime, stageTrialOnly, stageSpeechEvidence, stageActionEvidence);
       const callCtx = await callContext(runtime);
       const verdict = requiredString(parsed, 'verdict');
       if (verdict !== 'pass' && verdict !== 'blocked') throw new ToolArgsError('verdict 只能是 pass 或 blocked');
@@ -2591,6 +2606,7 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
         summary: requiredString(parsed, 'summary'),
         findings,
         ...(trialInflight === undefined ? {} : { trialInflight }),
+        ...(actionRetentions === undefined ? {} : { actionRetentions }),
         ...optionalString(parsed, 'projectDir') === undefined ? {} : { projectDir: optionalString(parsed, 'projectDir') as string },
       };
       const result: ReviewResult = await service.reviewDraft(callCtx, input);
@@ -2600,10 +2616,12 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
       return toJson(result);
     },
     presentCall: args => {
-      // 调用卡不外带在途原文或引文：浅拷贝后删键，不改动宿主传入的 args（可能是冻结对象）；成功失败同处理。
-      if (typeof args === 'object' && args !== null && Object.hasOwn(args, 'trialInflight')) {
+      // 调用卡不外带在途原文、引文或动作引用：浅拷贝后删键，不改动宿主传入的 args（可能是冻结对象）；成功失败同处理。
+      if (typeof args === 'object' && args !== null
+        && (Object.hasOwn(args, 'trialInflight') || Object.hasOwn(args, 'actionRetentions'))) {
         const projection: Record<string, unknown> = { ...(args as Record<string, unknown>) };
         delete projection.trialInflight;
+        delete projection.actionRetentions;
         return genericCard('同版审核草稿', projection);
       }
       return genericCard('同版审核草稿', args);

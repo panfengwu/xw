@@ -4,6 +4,7 @@ import type { RelationshipChangeProposal } from './relationships.js';
 import type { StateChangeProposal } from './story-records.js';
 import type { StageHandoffStamp } from './stage-handoff.js';
 import type { StageTrialSpeechDraft, StageTrialSpeechVersionRecord } from './stage-speech.js';
+import type { RecordV1 } from './trial-actions.js';
 
 /**
  * 普通续写的领域规则：前章解析与前章绑定、草稿版本、同版审核、试稿、作者授权与采用。
@@ -340,6 +341,8 @@ export interface ReviewRecord {
   readonly reviewedAt: string;
   /** 仅 stage 试读审核可选：本版收尾仍在发生的一处原文；无标注省略。 */
   readonly trialInflight?: TrialInflightMark;
+  /** 仅 stage 试读同稿审核可选：本版显式保留的动作与可见片段；无正选省略。 */
+  readonly trialActions?: RecordV1;
 }
 
 /** 审核请求（模型给出，程序核对原句与版本）。 */
@@ -579,6 +582,8 @@ export interface PreviewRecord {
   readonly trialSource?: StageTrialPreviewSource;
   /** 仅新生成且带 trialSource 的 stage 试读回执：选中审核在途原文标注（含未标注）的稳定校验值；旧卡省略。 */
   readonly trialInflightSha256?: string;
+  /** 仅新生成且带 trialSource 的 stage 试读回执：选中审核动作取舍的稳定校验值；无正选/旧卡省略。 */
+  readonly trialActionsSha256?: string;
   /** 仅 stage 试读：同一 versionId 的一份有效实说/实听记录（两张卡共用）。 */
   readonly stageSpeech?: StageTrialSpeechVersionRecord;
 }

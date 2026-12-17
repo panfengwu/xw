@@ -39,9 +39,16 @@ import type {
   StageTrialBindingIdentity,
 } from '../domain/actor-stage.js';
 import type { ActorRuntimeEvidence, ActorRuntimeOutcome, ActorRuntimePort } from './actor-runtime.js';
+import { collectActionOffers } from './action-offers.js';
 import { buildStageActionReceipt } from './stage-action-receipt.js';
 import type { StageActionReceipt } from './stage-action-receipt.js';
-import type { StageSpeechEvidence, StageSpeechRequestFact, StageSpeechSelectionItem } from './stage-speech.js';
+import type { StageActionEvidence } from './stage-action-evidence.js';
+import type { StageSpeechEvidence, StageSpeechRequestFact, StageSpeechScope, StageSpeechSelectionItem } from './stage-speech.js';
+
+/** 0.2.46 动作取舍的作用域：沿用说听作用域，再补本场已核的正规项目目录。 */
+export interface StageActionScope extends StageSpeechScope {
+  readonly projectDir: string;
+}
 
 /** 给一位人物取本人可用的材料；失败表示缺材料，不再发请求。 */
 export interface ActorMaterialPort {
@@ -85,6 +92,10 @@ export interface ActorStageDeps {
   readonly speechEvidence?: StageSpeechEvidence;
   /** 仅 stage 试读的内部可选开关：成功 next 且有已选动作时附动作交接回执；旧构造默认关。 */
   readonly stageActionReceipt?: boolean;
+  /** 仅 stage 试读：与主笔同稿审核共用的内存动作引用登记器；旧构造默认不注入。 */
+  readonly actionEvidence?: StageActionEvidence;
+  /** 仅 stage 试读：按本场身份取动作作用域（含每场缓存的正规目录）；缺省不生成引用。 */
+  readonly actionScopeOf?: (scene: StageScene) => StageActionScope | undefined;
 }
 
 /** 调度失败。 */
@@ -95,6 +106,13 @@ export interface ActorStageFailure {
   /** 仅绑定场 dispatch 失败：本次调用是否已把请求交给运行时（发前 false、发后/迟到 true）。 */
   readonly requestsSent?: boolean;
   readonly [key: string]: unknown;
+}
+
+/** 一条可在同稿审核中取舍的动作引用；不含动作原文或人物姓名。 */
+export interface StageActionChoice {
+  readonly selectedIndex: number;
+  readonly actionRef: string;
+  readonly saw: readonly { readonly viewIndex: number; readonly sawRef: string }[];
 }
 
 /** 一次唤起的结果。 */
@@ -122,6 +140,10 @@ export interface ActorStageDispatchResult {
   readonly speechItems?: readonly StageSpeechSelectionItem[];
   /** 仅 stage 试读成功 next 且有已选动作时出现：只核对试演收件，不证明动作完成或人物感受。 */
   readonly actionReceipt?: StageActionReceipt;
+  /** 仅 stage 试读成功 next 且登记器给出合格引用时出现；没有合格项省略。 */
+  readonly actionChoices?: readonly StageActionChoice[];
+  /** 当拍有已核的本人自收时，仅列其视图原下标；仍核实收，但不能作为旁观所见。 */
+  readonly actionSelfViewIndexes?: readonly number[];
 }
 
 /** 选用结果。 */
@@ -390,6 +412,7 @@ export class ActorStage {
         state.scene = { ...state.scene, withdrawn: true, epoch: state.scene.epoch + 1 };
         state.speechRef = undefined;
         this.deps.speechEvidence?.invalidateScene(state.scene);
+        this.deps.actionEvidence?.invalidate(state.abort.signal);
         state.abort.abort();
         return failure(verified.code, verified.message);
       }
@@ -811,6 +834,7 @@ export class ActorStage {
     state.scene = { ...state.scene, withdrawn: true, epoch: state.scene.epoch + 1 };
     state.speechRef = undefined;
     this.deps.speechEvidence?.invalidateScene(state.scene);
+    this.deps.actionEvidence?.invalidate(state.abort.signal);
     state.abort.abort(new Error(verified.message));
     return failure(verified.code, verified.message);
   }
@@ -939,6 +963,7 @@ export class ActorStage {
       state.beat = undefined;
       state.speechRef = undefined;
       this.deps.speechEvidence?.invalidateScene(state.scene);
+      this.deps.actionEvidence?.invalidate(state.abort.signal);
       return true;
     };
     // 同一旁听者收到两段也只唤醒一次；两段按投递顺序进同一份材料。
@@ -949,6 +974,7 @@ export class ActorStage {
         if (progress.sent === true) {
           // 失败转送只留在内存，不能连同上一拍选用被冻结进新稿。
           this.deps.speechEvidence?.invalidateScene(state.scene);
+          this.deps.actionEvidence?.invalidate(state.abort.signal);
           state.speechRef = undefined;
           const invalidated = invalidateAdvanced();
           if (invalidated || (state.transition === transition && state.scene.withdrawn)) {
@@ -963,6 +989,8 @@ export class ActorStage {
       // 新一拍已成功落拍：组合动作交接回执。先确认仍是这次 transition 的结果、场景未换/未撤换/未关闭，
       // 再用上一拍事实快照、本次已核 views 原序与本次请求事实快照；组合异常只省略新增字段。
       let actionReceipt: StageActionReceipt | undefined;
+      let actionChoices: readonly StageActionChoice[] | undefined;
+      let actionSelfViewIndexes: number[] | undefined;
       if (this.deps.stageActionReceipt === true) {
         try {
           const currentRequestFacts = state.lastRequestFacts;
@@ -977,20 +1005,56 @@ export class ActorStage {
             && recordedBeat.beat === advancedScene.beat
             && recordedBeat.epoch === advancedScene.epoch;
           if (stillThisBeat) {
-            actionReceipt = buildStageActionReceipt({
+            const actionInput = {
               before: originalScene,
               beat: originalBeat,
               after: advancedScene,
               prior: priorRequestFacts,
               views: validated.perceptions,
               current: currentRequestFacts,
-            });
+            };
+            actionReceipt = buildStageActionReceipt(actionInput);
+            // 同一批原始材料先出 045 回执，再由 B 建候选、D 登记引用；任何异常只省略新增字段。
+            if (actionReceipt !== undefined && this.deps.actionEvidence !== undefined && this.deps.actionScopeOf !== undefined) {
+              try {
+                const scope = this.deps.actionScopeOf(originalScene);
+                if (scope !== undefined) {
+                  const offers = collectActionOffers(actionInput, actionReceipt);
+                  if (offers.length > 0) {
+                    const choices = this.deps.actionEvidence.offer(scope, state.abort.signal, offers);
+                    if (choices.length > 0) {
+                      // 045 的回执只记是否收到。本人收到自己的动作也可已核，但 B 不会给它旁观引用。
+                      // 只从本次已核场景识别这一个例外，不以 choices 缺项反推“自收”。
+                      const self = actionReceipt.items.flatMap(item => {
+                        const offer = offers.find(row => row.selectedIndex === item.selectedIndex);
+                        if (offer === undefined) return [];
+                        return item.saw.filter(view => view.receipt === 'verified'
+                          && validated.perceptions[view.viewIndex]?.holder === offer.actor)
+                          .map(view => view.viewIndex);
+                      });
+                      if (self.length > 0) actionSelfViewIndexes = self.sort((a, b) => a - b);
+                      actionChoices = choices;
+                    }
+                  }
+                }
+              } catch {
+                actionChoices = undefined;
+              }
+            }
           }
         } catch {
           actionReceipt = undefined;
+          actionChoices = undefined;
         }
       }
-      const receipted = actionReceipt === undefined ? result : { ...result, actionReceipt };
+      const receipted = {
+        ...result,
+        ...(actionReceipt === undefined ? {} : { actionReceipt }),
+        ...(actionChoices === undefined ? {} : {
+          actionChoices,
+          ...(actionSelfViewIndexes === undefined ? {} : { actionSelfViewIndexes }),
+        }),
+      };
       let updatedSpeech: ReturnType<StageSpeechEvidence['next']> | undefined;
       if (previousSpeechRef !== undefined && this.deps.speechEvidence !== undefined) {
         updatedSpeech = this.deps.speechEvidence.next({
@@ -1013,6 +1077,7 @@ export class ActorStage {
     } catch (error) {
       if (progress.sent === true) {
         this.deps.speechEvidence?.invalidateScene(state.scene);
+        this.deps.actionEvidence?.invalidate(state.abort.signal);
         state.speechRef = undefined;
         invalidateAdvanced();
       } else {
@@ -1043,6 +1108,7 @@ export class ActorStage {
     state.beat = undefined;
     state.speechRef = undefined;
     this.deps.speechEvidence?.invalidateScene(state.scene);
+    this.deps.actionEvidence?.invalidate(state.abort.signal);
     return { ok: true, action: 'withdraw', scene: sceneView(state.scene), stateWritten: false };
   }
 
@@ -1079,6 +1145,7 @@ export class ActorStage {
       if (!state.scene.withdrawn) state.scene = withdrawStageScene(state.scene);
       state.speechRef = undefined;
       this.deps.speechEvidence?.invalidateScene(state.scene);
+      this.deps.actionEvidence?.invalidate(state.abort.signal);
       state.abort.abort(new Error('stage disposed'));
     }
     this.scenes.clear();

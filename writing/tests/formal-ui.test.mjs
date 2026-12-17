@@ -242,7 +242,7 @@ test('正式发布包不含测试开关，恢复入口文案为「核对结果�
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(manifest.name, '@local/dsh-writing');
   // 0.2.42 增加绑定版首拍；正式卡 UI 不变。
-  assert.equal(manifest.version, '0.2.45');
+  assert.equal(manifest.version, '0.2.46');
   const client = await readFile(new URL('../client.js', import.meta.url), 'utf8');
   assert.ok(client.includes('核对结果'));
   assert.ok(!client.includes('恢复结果（测试）'));

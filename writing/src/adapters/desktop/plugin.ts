@@ -17,6 +17,7 @@ import { createWorldToolDefinition } from './world-tools.js';
 import { createActorPresetManager, DEFAULT_ACTOR_PRESET } from './actor-preset.js';
 import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
 import { createActorTool } from './actor-tools.js';
+import { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { StageSpeechEvidence } from '../../application/stage-speech.js';
 import {
   ALLOWED_GLOBAL_TOOLS,
@@ -135,9 +136,13 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   const stageSpeechEvidence = stageTrialOnly
     ? new StageSpeechEvidence({ nextRef: () => `speech-${randomUUID().replace(/-/gu, '').slice(0, 12)}` })
     : undefined;
+  // 仅 stage 试读创建一个内存动作引用登记器，供 actor next 登记与同稿审核解析共用；非 stage 永远不建。
+  const stageActionEvidence = stageTrialOnly
+    ? new StageActionEvidence({ nextId: () => randomUUID().replace(/-/gu, '') })
+    : undefined;
   const readOnly = { characterProfiles, plotlineLedger };
   const definitions = createWritingToolDefinitions(
-    ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence, previewBasis,
+    ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence, previewBasis, stageActionEvidence,
   );
   // F1：世界沙盘是显式选择的能力；默认关闭时不注册工具、不写任何沙盘文件。
   if (worldSandbox) definitions.push(createWorldToolDefinition(ctx));
@@ -154,6 +159,7 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
       },
       stageTrialOnly,
       ...(stageSpeechEvidence === undefined ? {} : { speechEvidence: stageSpeechEvidence }),
+      ...(stageActionEvidence === undefined ? {} : { actionEvidence: stageActionEvidence }),
       maxConcurrent: config.actorStage?.maxConcurrent ?? (stageTrialOnly ? 2 : 3),
       timeoutMs: config.actorStage?.timeoutMs ?? (stageTrialOnly ? 60_000 : 90_000),
       maxBeats: config.actorStage?.maxBeats ?? 2,
@@ -163,6 +169,7 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
       ctx.effect(() => () => {
         actor.dispose();
         stageSpeechEvidence?.dispose();
+        stageActionEvidence?.dispose();
         void presets.dispose();
       }, 'writing-core: actor stage');
     }
