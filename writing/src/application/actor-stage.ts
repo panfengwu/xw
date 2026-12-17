@@ -43,6 +43,7 @@ import { collectActionOffers } from './action-offers.js';
 import { buildStageActionReceipt } from './stage-action-receipt.js';
 import type { StageActionReceipt } from './stage-action-receipt.js';
 import type { StageActionEvidence } from './stage-action-evidence.js';
+import type { TrialActionsProjection } from '../domain/trial-actions.js';
 import type { StageSpeechEvidence, StageSpeechRequestFact, StageSpeechScope, StageSpeechSelectionItem } from './stage-speech.js';
 
 /** 0.2.46 动作取舍的作用域：沿用说听作用域，再补本场已核的正规项目目录。 */
@@ -62,6 +63,8 @@ export interface ActorMaterialPort {
       readonly priorSaid?: readonly ActorPriorSaid[];
       /** 仅绑定试读首拍：本人那一版的旧说听肯定项；普通/首章省略。 */
       readonly priorScene?: ActorPriorSceneInput;
+      /** 仅绑定试读首拍：本人那一版主笔明确保留的动作与所见投影；普通/首章省略。 */
+      readonly priorActions?: TrialActionsProjection;
     }
     | { readonly ok: false; readonly code: string; readonly message: string }>;
 }
@@ -426,6 +429,17 @@ export class ActorStage {
     const materials = await this.deps.materials.load({ scene: state.scene, actor });
     if (!materials.ok) return failure('stage_material_missing', `缺少 ${actor} 的材料，未发请求：${materials.message}`, { materialCode: materials.code });
     const actorPerceptions = state.scene.perceptions.filter(item => item.holder === actor);
+    // 仅绑定首拍能把本人已核动作/所见交给材料包；普通续写、首章和普通模式即使材料端口误带也不投。
+    const priorActions = bound && materials.priorActions !== undefined
+      && (materials.priorActions.did.length > 0 || materials.priorActions.saw.length > 0)
+      ? {
+        did: materials.priorActions.did.map(item => ({ text: item.text })),
+        saw: materials.priorActions.saw.map(item => ({
+          fragment: item.fragment,
+          ...(item.recognizedFrom === undefined ? {} : { recognizedFrom: item.recognizedFrom }),
+        })),
+      }
+      : undefined;
     const built = buildActorPacket({
       actor,
       location: state.scene.location,
@@ -441,6 +455,7 @@ export class ActorStage {
       ...(bound || materials.priorHeard === undefined || materials.priorHeard.length === 0 ? {} : { priorHeard: materials.priorHeard }),
       ...(bound || materials.priorSaid === undefined || materials.priorSaid.length === 0 ? {} : { priorSaid: materials.priorSaid }),
       ...(bound && materials.priorScene !== undefined ? { priorScene: materials.priorScene } : {}),
+      ...(priorActions === undefined ? {} : { priorActions }),
       perceptions: actorPerceptions,
       ...(bound ? {} : { ownOutward: state.scene.ownOutward ?? [] }),
     });

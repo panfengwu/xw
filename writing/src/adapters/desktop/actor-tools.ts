@@ -13,7 +13,7 @@ import { stageHandoffUnseenParts } from '../../domain/stage-handoff.js';
 import type { ActorKnowledgeInput, ActorPerception, ActorPriorHeard, ActorPriorSaid, ActorRelationshipInput } from '../../domain/actor-context.js';
 import type { StageParticipant, StageReach, StageScene, StageSceneIdentity, StageSpokenCutInput } from '../../domain/actor-stage.js';
 import { TRIAL_INFLIGHT_MAX_LENGTH } from '../../domain/continuation.js';
-import type { StageTrialSceneSnapshot } from '../../application/trial-scene-snapshot.js';
+import type { StageTrialSceneActorMaterial, StageTrialSceneSnapshot } from '../../application/trial-scene-snapshot.js';
 import type { CallContext } from '../../application/ports.js';
 import type { RelationshipQueryResult, ActorKnowledgeQueryResult, KnowledgeQueryResult, StatusResult, WritingService } from '../../application/writing-service.js';
 import { checkContinuation } from './continuation-check.js';
@@ -330,17 +330,7 @@ function hasLongHalfFragment(fragment: string): boolean {
 
 const priorSceneOverlapMessage = '开场材料与本绑定旧版说听重叠，且没有本场新来路：旧闻不能冒充当前感知。position 不要重贴旧片段；本场确实又听见时，请用现有 heard 给出符合现场校验的 recognizedFrom，或对该条 perception 显式 reheard=true 标为本场重听。请修正后重试 open；重听标记只表示本场声明的来路，不证明事情确实发生。';
 
-type TrialPriorSceneHeard = {
-  readonly channel: 'heard' | 'half_heard';
-  readonly fragment: string;
-  readonly recognizedFrom?: string;
-};
-
-function trialActorMaterialOf(snapshot: StageTrialSceneSnapshot, actor: string): {
-  readonly said: readonly { readonly text: string }[];
-  readonly heard: readonly TrialPriorSceneHeard[];
-  readonly duplicateHolder: boolean;
-} | undefined {
+function trialActorMaterialOf(snapshot: StageTrialSceneSnapshot, actor: string): StageTrialSceneActorMaterial | undefined {
   if (!Object.hasOwn(snapshot.actors, actor)) return undefined;
   return snapshot.actors[actor];
 }
@@ -495,11 +485,22 @@ export function createActorTool(options: ActorToolOptions): { readonly tool: Dsh
             return { ok: false, code: 'stage_trial_actor_speech_conflict', message: '该人物在旧版同一发言中有重复听闻记录；只停该人本次请求，未交出旧材料' };
           }
           // 只读开场时冻结的同一份逐人视图；不按人重新读盘，也不查询正式知识、旧交接或当前写手材料。
+          // priorActions 只从这份已核逐人视图取；无个人项时整字段省略，不能由注入材料补写。
+          const priorActions = material.priorActions === undefined
+            ? undefined
+            : {
+              did: material.priorActions.did.map(item => ({ text: item.text })),
+              saw: material.priorActions.saw.map(item => ({
+                fragment: item.fragment,
+                ...(item.recognizedFrom === undefined ? {} : { recognizedFrom: item.recognizedFrom }),
+              })),
+            };
           return {
             ok: true,
             knowledge: [],
             relationships: [],
             priorScene: { said: material.said, heard: material.heard },
+            ...(priorActions === undefined ? {} : { priorActions }),
           };
         }
         if (!scene.registered) return { ok: true, knowledge: [], relationships: [] };
@@ -824,6 +825,8 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
           relationships: injected.relationships,
           ...(injected.atCut === undefined ? {} : { atCut: injected.atCut }),
           ...(base.priorScene === undefined ? {} : { priorScene: base.priorScene }),
+          // 注入材料只能补 knowledge/relationships/atCut；仅绑定快照能提供 priorActions，不能被注入覆盖、伪装或删除。
+          ...(base.priorActions === undefined ? {} : { priorActions: base.priorActions }),
         };
       },
     };
@@ -849,7 +852,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
 
   const baseActorToolDescription = '按需唤醒独立人物演员（需预设显式开启；默认不可用）。open 冻结本拍地点、在场者与逐人可感知片段；visibleTo 表示哪些其他在场者能察觉此人（不是此人看见谁），省略=默认可察觉、显式空数组=没人能察觉；把本人写进来只去掉这条冗余自指，不会扩大别人的可见范围。每拍最多唤醒人数以 open 返回的 limits.maxConcurrent 为准，超过会明确拒绝，不会悄悄删人。dispatch 只唤醒 feedback=now 的人，每人单独一次隔离子会话，交回一项发言/动作/另一种走法/沉默；select 由主写手选用，privateNote 只给写手；next 只把已选用且本人确实可感知的连续片段投给下一拍；withdraw 撤换整场。候选不是已发生，不写正文、审核、采用或正式索引。失败、超时、取消与沉默分开记录。跨会话续写接上一刻时：前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；不要把已经答过的旧话当新问题。不要从前章自动猜事实，也不要把全文塞给角色。';
   const actorToolDescription = options.stageTrialOnly === true
-    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。next 结果若带 actionChoices，是主写手可在同稿 writing_review.actionRetentions 里按引用选择的动作与已核所见；引用只给主写手，不投给演员，不代表动作完成、入稿或人物记得。仅本模式的 open 另可传 trialTaskId 打开绑定试读首拍：只读取该绑定选中版按人投递的旧说听，与 opening、continuationId 互斥；本场只出一拍候选，select/next/evidence 明确拒绝，不产生 speechRef，也不回传旧材料或完整请求。'
+    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。next 结果若带 actionChoices，是主写手可在同稿 writing_review.actionRetentions 里按引用选择的动作与已核所见；引用只给主写手，不投给演员，不代表动作完成、入稿或人物记得。仅本模式的 open 另可传 trialTaskId 打开绑定试读首拍：只读取该绑定选中版按人投递的旧说听与主笔保留的本人动作/所见，与 opening、continuationId 互斥；本场只出一拍候选，select/next/evidence 明确拒绝，不产生 speechRef，也不回传旧材料或完整请求。'
     : baseActorToolDescription;
 
   const tool: DshToolDefinition = {
@@ -866,7 +869,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
         ...(options.stageTrialOnly === true ? {
           trialTaskId: {
             type: 'string',
-            description: '仅 open：已绑定试读底稿的任务号（trialbind-…）；只读取该绑定选中版按人投递的旧说听，与 opening、continuationId 互斥。不能自填 priorScene、旧说听、卡、版、哈希或上场来源。',
+            description: '仅 open：已绑定试读底稿的任务号（trialbind-…）；只读取该绑定选中版按人投递的旧说听与主笔保留的本人动作/所见，与 opening、continuationId 互斥。不能自填 priorScene、priorActions、旧说听、卡、版、哈希或上场来源。',
           },
         } : {}),
         projectDir: { type: 'string', description: '可选：作品目录；默认会话工作区' },

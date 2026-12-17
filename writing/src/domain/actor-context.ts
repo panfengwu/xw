@@ -13,6 +13,7 @@
 import { ACTOR_CUT_NOTE } from './actor-cut.js';
 import type { StageHandoffHeard } from './stage-handoff.js';
 import type { StageTrialActorSpeechMaterial } from './stage-speech.js';
+import type { TrialActionsProjection } from './trial-actions.js';
 
 /** 记忆渠道；与人物所知记录的 acquisition 同名。 */
 export type ActorMemoryChannel = 'witnessed' | 'heard' | 'told' | 'guessed' | 'misbelieved' | 'unknown';
@@ -127,6 +128,33 @@ export interface ActorPriorScene {
   readonly heard: readonly ActorPriorSceneHeard[];
 }
 
+/** 一条本人前场动作：只取 046b 逐人投影的原文，不带姓名、引用或其它元数据。 */
+type ActorPriorActionDid = Readonly<TrialActionsProjection['did'][number]>;
+
+/** 一条本人前场所见：只取 046b 逐人投影的片段与可选原认源。 */
+type ActorPriorActionSaw = Readonly<TrialActionsProjection['saw'][number]>;
+
+/**
+ * 传入 ActorPacketInput 的本人前场材料（只读兼容）。
+ * 与 046b `TrialActionsProjection` 同形但数组和条目只读，`TrialActionsProjection` 与只读快照材料都可直接传入；
+ * 构造器按白名单逐项复制自身值，不展开透传。只收本人一侧，不含 holder/actor、完整记录或任何附加元数据。
+ */
+export interface ActorPriorActionsInput {
+  readonly did: readonly ActorPriorActionDid[];
+  readonly saw: readonly ActorPriorActionSaw[];
+}
+
+/**
+ * 绑定试读首拍材料包里的本人前场材料（只读兼容形状）：
+ * did 为本人此前那一版里主笔保留的动作原文，saw 为本人实际看见的片段与已有原认源（原匿名不带该键）。
+ * 与 046b 同形不同义：不是本场 perceived，不表示动作已完成或人物一定记得。
+ * 两桶都空时整个字段省略；只要有一项，did 与 saw 两个数组都出现。
+ */
+export interface ActorPriorActions {
+  readonly did: readonly ActorPriorActionDid[];
+  readonly saw: readonly ActorPriorActionSaw[];
+}
+
 /** 发给一位演员的完整材料包。 */
 export interface ActorPacket {
   readonly version: 1;
@@ -154,6 +182,8 @@ export interface ActorPacket {
   readonly priorSaid?: readonly ActorPriorSaid[];
   /** 仅绑定试读首拍：本人此前那一版里确实说过的与确实听见的（按人分别计数）；不是整套经历。 */
   readonly priorScene?: ActorPriorScene;
+  /** 仅绑定试读首拍：本人此前那一版里主笔保留的本人动作与本人所见；与旧说听、当前感知分开。 */
+  readonly priorActions?: ActorPriorActions;
   /** 本人实际可感知的片段，按发生顺序；不带写手的私有依据说明。 */
   readonly perceived: readonly {
     readonly channel: ActorPerception['channel'];
@@ -199,6 +229,8 @@ export interface ActorPacketInput {
   readonly priorSaid?: readonly ActorPriorSaid[];
   /** 仅绑定试读首拍：本人旧说听肯定项（逐条一次有效发言）；普通/首章路径省略。 */
   readonly priorScene?: ActorPriorSceneInput;
+  /** 仅绑定试读首拍：上层按本人展开的 046b 动作/所见投影；普通/首章路径省略。 */
+  readonly priorActions?: ActorPriorActionsInput;
   readonly perceptions?: readonly ActorPerception[];
   /** 只含本人、且已用于当前有效拍转送的外显言行；由应用层按拍次顺序追加。 */
   readonly ownOutward?: readonly ActorOwnOutward[];
@@ -286,6 +318,127 @@ function aggregatePriorScene(input: ActorPriorSceneInput | undefined): ActorPrio
   }
   if (said.length === 0 && heard.length === 0) return undefined;
   return { said, heard };
+}
+
+const PRIOR_ACTION_BUCKET_MAX = 8;
+const PRIOR_ACTION_TEXT_MAX = 600;
+const PRIOR_ACTION_FROM_MAX = 80;
+const PRIOR_ACTION_ARRAY_INDEX = /^(?:0|[1-9][0-9]*)$/u;
+const PRIOR_ACTION_FORBIDDEN_IN_NAME = /[\p{Cc}\u2028\u2029]/u;
+
+/** 普通对象：只接受 Object.prototype 或 null 原型；数组、类实例、日期、映射等一律不算。 */
+function priorPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * 只接受恰好包含 required（以及允许的 optional）自身键的对象。
+ * 不依赖键次序；额外键（包括符号键、不可枚举键）、缺键或非对象一律拒绝。
+ */
+function priorExactKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean {
+  const keys = Reflect.ownKeys(value);
+  if (keys.length < required.length || keys.length > required.length + optional.length) return false;
+  for (const key of keys) {
+    if (typeof key !== 'string' || (!required.includes(key) && !optional.includes(key))) return false;
+  }
+  for (const key of required) {
+    if (!Object.hasOwn(value, key)) return false;
+  }
+  return true;
+}
+
+/** 只接受标准数组：长度不超过 max，0..length-1 全部存在，自身键只有这些下标与 length。 */
+function priorExactArray(value: unknown, max: number): readonly unknown[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const length: number = value.length;
+  if (!Number.isSafeInteger(length) || length > max) return undefined;
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== length + 1) return undefined;
+  const items: unknown[] = [];
+  for (let index = 0; index < length; index += 1) {
+    if (!Object.hasOwn(value, index)) return undefined;
+    items.push(value[index]);
+  }
+  for (const key of keys) {
+    if (key === 'length') continue;
+    if (typeof key !== 'string' || !PRIOR_ACTION_ARRAY_INDEX.test(key)) return undefined;
+    const index = Number(key);
+    if (!Number.isSafeInteger(index) || index >= length) return undefined;
+  }
+  return items;
+}
+
+/** 动作与所见片段：非空且非纯空白，最长 600 个 JS 单元；保留原样，不 trim、不折叠。 */
+function priorActionText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length === 0 || value.length > PRIOR_ACTION_TEXT_MAX || value.trim().length === 0) return undefined;
+  return value;
+}
+
+/** 原认源只认已有的合法精确姓名：非空、最长 80 单元、首尾无空白、无控制字符或行分隔符。 */
+function priorRecognizedFrom(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length === 0 || value.length > PRIOR_ACTION_FROM_MAX) return undefined;
+  if (value.trim() !== value || PRIOR_ACTION_FORBIDDEN_IN_NAME.test(value)) return undefined;
+  return value;
+}
+
+/**
+ * 按白名单组装本人前场动作/所见：只读输入，逐项复制成新对象与数组。
+ * - 输入必须是只含 did/saw 两个数组的普通对象；任一数组缺失、超长（每桶上限 8）、稀疏、带额外属性，
+ *   或任一文本空/纯空白/超 600 单元、任一条目含额外字段或非法认源，整份不采信，省略整个新桶；
+ *   不跳过坏行后“半投”，也不把坏桶退回给知识、记忆、感知或旧说听。
+ * - did 与 saw 各自保持输入顺序与原文；同文重复项原样保留，不去重、不计数，不把两桶拼成全局先后。
+ * - 两桶都空时省略整个 priorActions；只要有一项，两个数组键都出现。
+ * - 只读值副本、冻结安全；坏 getter/代理等异常读取也按整份无效处理，不抛到上层。
+ * - 原认源只认合法精确姓名且不能是本人（046b 里认源恒为动作本人、不等于所见者）。
+ */
+function assemblePriorActions(value: unknown, actor: string): ActorPriorActions | undefined {
+  try {
+    if (!priorPlainObject(value) || !priorExactKeys(value, ['did', 'saw'])) return undefined;
+    const rawDid = priorExactArray(value.did, PRIOR_ACTION_BUCKET_MAX);
+    const rawSaw = priorExactArray(value.saw, PRIOR_ACTION_BUCKET_MAX);
+    if (rawDid === undefined || rawSaw === undefined) return undefined;
+    const did: { text: string }[] = [];
+    for (const raw of rawDid) {
+      if (!priorPlainObject(raw) || !priorExactKeys(raw, ['text'])) return undefined;
+      const text = priorActionText(raw.text);
+      if (text === undefined) return undefined;
+      did.push({ text });
+    }
+    const saw: { fragment: string; recognizedFrom?: string }[] = [];
+    for (const raw of rawSaw) {
+      if (!priorPlainObject(raw) || !priorExactKeys(raw, ['fragment'], ['recognizedFrom'])) return undefined;
+      const fragment = priorActionText(raw.fragment);
+      if (fragment === undefined) return undefined;
+      if (Object.hasOwn(raw, 'recognizedFrom')) {
+        const recognizedFrom = priorRecognizedFrom(raw.recognizedFrom);
+        if (recognizedFrom === undefined || recognizedFrom === actor) return undefined;
+        saw.push({ fragment, recognizedFrom });
+      } else {
+        saw.push({ fragment });
+      }
+    }
+    if (did.length === 0 && saw.length === 0) return undefined;
+    return { did, saw };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 读取输入上的 priorActions：属性读取异常也只省略新桶，不破坏其它旧材料。 */
+function readPriorActions(input: ActorPacketInput): ActorPriorActions | undefined {
+  try {
+    return assemblePriorActions((input as { readonly priorActions?: unknown }).priorActions, input.actor);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -402,6 +555,8 @@ export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
 
   // 仅绑定试读首拍会传入 priorScene；普通/首章/旧路径不传，整字段不出现。
   const priorScene = aggregatePriorScene(input.priorScene);
+  // 仅绑定试读首拍会传入 priorActions；只从本人已分人投影白名单组装，旧规则与其它桶不受影响。
+  const priorActions = readPriorActions(input);
 
   const perceived: ActorPacket['perceived'][number][] = [];
   for (const item of input.perceptions ?? []) {
@@ -443,6 +598,7 @@ export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
       ...(priorHeard.length === 0 ? {} : { priorHeard }),
       ...(priorSaid.length === 0 ? {} : { priorSaid }),
       ...(priorScene === undefined ? {} : { priorScene }),
+      ...(priorActions === undefined ? {} : { priorActions }),
       perceived,
       ...(ownOutward.length === 0 ? {} : {
         ownOutward: {

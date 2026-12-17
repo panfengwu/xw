@@ -7,11 +7,11 @@ import {
   parseTrialActions,
   projectTrialActions,
   readReviewTrialActions,
-  readStoredTrialActions,
   sameVersionTrialActionsConflict,
   trialActionsSha256Payload,
 } from './trial-action-retention.js';
 import type { ActionRetentionPick } from './trial-action-retention.js';
+import { verifyBoundActionRecord } from './verified-trial-actions.js';
 import {
   parseStageTrialSpeechDraft,
   parseStageTrialSpeechVersionRecord,
@@ -2952,10 +2952,18 @@ export class WritingService {
       const checked = await this.checkStageTrialBindSource(ctx, projectDir, loaded.record);
       if (isFailure(checked)) return stageTrialActorActionsSourceFailure(checked.code);
       // 直接用同一次 checked 留下的 sourceWork 与选中卡/审核，不再按任务号重读源文件。
-      const actions = await this.readTrialActionsForBind(checked, actor);
-      if (isFailure(actions)) {
-        return failure(actions.code, actions.message);
+      // 记录级检查（唯一性、单侧/坏结构、摘要、同版卡冲突）统一收在 B 的纯核对函数；这里只按人投影。
+      const verified = await verifyBoundActionRecord(
+        checked.sourceWork.record,
+        checked.prepared.source,
+        this.ports.hasher,
+      );
+      if (verified.ok !== true) {
+        return failure(verified.code, verified.message);
       }
+      const projection = verified.kind === 'recorded'
+        ? projectTrialActions(verified.record, actor)
+        : { did: [], saw: [] };
       return {
         ok: true,
         action: 'read-trial-actor-actions',
@@ -2964,9 +2972,12 @@ export class WritingService {
         actor,
         experiencesReady: false,
         actionsPinnedAtBind: false,
-        actionStatus: actions.actionStatus,
-        did: actions.did,
-        saw: actions.saw,
+        actionStatus: verified.kind === 'recorded' ? 'recorded' : 'unknown',
+        did: projection.did.map(item => ({ text: item.text })),
+        saw: projection.saw.map(item => ({
+          fragment: item.fragment,
+          ...(item.recognizedFrom === undefined ? {} : { recognizedFrom: item.recognizedFrom }),
+        })),
       };
     } catch {
       return failure('stage_trial_actor_actions_source_unavailable', '读取绑定版动作记录失败；未交出动作');
@@ -3135,6 +3146,14 @@ export class WritingService {
       const binding = loaded.record;
       const prepared = checked.prepared;
       const source = prepared.source;
+      // 说听门槛与错误优先级保持原样；通过后在同一份已核 source work 上验一次选中版动作，
+      // 不按人重复读源。absence（unknown）与损坏/冲突分开：损坏整场拒绝，绝不降级成没有动作。
+      const verifiedActions = await verifyBoundActionRecord(checked.sourceWork.record, source, this.ports.hasher);
+      if (verifiedActions.ok !== true) {
+        return failure(verifiedActions.code, verifiedActions.message);
+      }
+      const actionRecord = verifiedActions.kind === 'recorded' ? verifiedActions.record : undefined;
+      const actionDigest = verifiedActions.kind === 'recorded' ? verifiedActions.digest : undefined;
       // 只取选中稿的同版审核；无关版本的审核、卡和稿不参与摘要，新增它们不触发复核失败。
       const matchingReviews = checked.sourceWork.record.reviews.filter(item => {
         const value = objectRecord(item);
@@ -3158,11 +3177,24 @@ export class WritingService {
       const speechDigest = await this.ports.hasher.sha256(trialSceneSnapshotSpeechDigestPayload(speech));
       const materials: StageTrialSceneActorMaterial[] = actors.map(actor => {
         const material = stageTrialActorSpeechMaterial(speech, actor);
+        // 逐人动作投影只投本人：did 是本人保留动作的原文，saw 是本人保留的所见片段。
+        // 两桶都空（含动作全部属于未到场的人）时整字段省略；actionDigest 仍保留整版摘要。
+        const actions = actionRecord === undefined ? { did: [], saw: [] } : projectTrialActions(actionRecord, actor);
+        const priorActions = actions.did.length === 0 && actions.saw.length === 0
+          ? undefined
+          : {
+            did: actions.did.map(item => ({ text: item.text })),
+            saw: actions.saw.map(item => ({
+              fragment: item.fragment,
+              ...(item.recognizedFrom === undefined ? {} : { recognizedFrom: item.recognizedFrom }),
+            })),
+          };
         return {
           actor,
           said: material.said,
           heard: material.heard,
           duplicateHolder: stageTrialActorSpeechHasDuplicateHolder(speech, actor),
+          ...(priorActions === undefined ? {} : { priorActions }),
         };
       });
       const snapshot: StageTrialSceneSnapshot = {
@@ -3187,6 +3219,7 @@ export class WritingService {
         trialInflightSha256: prepared.preview.trialInflightSha256 ?? null,
         bindingDigest,
         speechDigest,
+        ...(actionDigest === undefined ? {} : { actionDigest }),
         speechStatus,
         speechPartial: speech.partial,
         actors: trialSceneActorMap(materials),
@@ -3606,62 +3639,6 @@ export class WritingService {
     expectedSha256: string | undefined,
   ): boolean {
     return sameVersionTrialActionsConflict(previews, versionId, expectedSha256);
-  }
-
-  /**
-   * 从同一次已核绑定读取中解析本版动作：直接用 checked 留下的 sourceWork 记录与选中卡/审核，
-   * 不重读源工作文件；分别报告缺省、单侧缺失、坏结构、摘要不符与同版卡冲突，坏记录不降级成无项。
-   */
-  private async readTrialActionsForBind(
-    checked: PreparedStageTrialBindSource,
-    actor: string,
-  ): Promise<
-    | {
-      readonly ok: true;
-      readonly actionStatus: 'unknown' | 'recorded';
-      readonly did: readonly { readonly text: string }[];
-      readonly saw: readonly { readonly fragment: string; readonly recognizedFrom?: string }[];
-    }
-    | Failure
-  > {
-    const record = checked.sourceWork.record;
-    const source = checked.prepared.source;
-    // 选中稿、审核、卡必须在该次记录里唯一；基础复核已校验，这里再作同口径兜底。
-    if (countStringId(record.drafts, 'draftId', source.draftId) !== 1
-      || countStringId(record.reviews, 'reviewId', source.reviewId) !== 1
-      || countStringId(record.previews, 'previewId', source.previewId) !== 1) {
-      return failure('stage_trial_actor_actions_card_conflict', '选中稿、审核或试读卡不能唯一定位；未交出动作记录');
-    }
-    const state = readStoredTrialActions(checked.prepared.review, checked.prepared.preview);
-    if (state.kind === 'partial') {
-      return failure('stage_trial_actor_actions_partial', '选中审核与试读卡的动作记录一侧缺失；未把它当作没有记录，未交出动作');
-    }
-    if (state.kind === 'invalid') {
-      return failure('stage_trial_actor_actions_invalid', '选中审核或试读卡的动作记录结构无效；未交出动作');
-    }
-    if (state.kind === 'unknown') {
-      if (this.trialActionsCardConflict(record.previews, source.versionId, undefined)) {
-        return failure('stage_trial_actor_actions_card_conflict', '同版试读卡的动作摘要存在冲突；未交出动作');
-      }
-      return { ok: true, actionStatus: 'unknown', did: [], saw: [] };
-    }
-    const expected = await this.ports.hasher.sha256(trialActionsSha256Payload(source.versionId, state.record));
-    if (state.sha256 !== expected) {
-      return failure('stage_trial_actor_actions_checksum_mismatch', '试读卡的动作摘要与选中审核不一致；未交出动作');
-    }
-    if (this.trialActionsCardConflict(record.previews, source.versionId, expected)) {
-      return failure('stage_trial_actor_actions_card_conflict', '同版试读卡的动作摘要存在冲突；未交出动作');
-    }
-    const projection = projectTrialActions(state.record, actor);
-    return {
-      ok: true,
-      actionStatus: 'recorded',
-      did: projection.did.map(item => ({ text: item.text })),
-      saw: projection.saw.map(item => ({
-        fragment: item.fragment,
-        ...(item.recognizedFrom === undefined ? {} : { recognizedFrom: item.recognizedFrom }),
-      })),
-    };
   }
 
   private async validateStageTrialPreview(
