@@ -186,6 +186,10 @@ export type {
   ActorPacketInput,
   ActorPacketResult,
   ActorPerception,
+  ActorPriorScene,
+  ActorPriorSceneHeard,
+  ActorPriorSceneInput,
+  ActorPriorSceneSaid,
   ActorRelationFact,
   ActorRelationshipInput,
   ActorSituationParticipant,
@@ -193,6 +197,7 @@ export type {
 export {
   acceptsStageReceipt,
   advanceStageScene,
+  isStageTrialBindScene,
   openStageScene,
   recordStageBeat,
   sceneBindingKey,
@@ -216,7 +221,13 @@ export type {
   StageScene,
   StageSceneIdentity,
   StageSceneInput,
+  StageSceneKind,
+  StageTrialBindingIdentity,
 } from './domain/actor-stage.js';
+export type {
+  StageTrialSceneActorMaterial,
+  StageTrialSceneSnapshot,
+} from './application/trial-scene-snapshot.js';
 export { ActorStage } from './application/actor-stage.js';
 export type {
   ActorMaterialPort,

@@ -9,8 +9,10 @@ import { ActorStage } from '../../application/actor-stage.js';
 import type { ActorMaterialPort, ActorStageDeps } from '../../application/actor-stage.js';
 import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
 import { stageHandoffUnseenParts } from '../../domain/stage-handoff.js';
-import type { ActorKnowledgeInput, ActorPriorHeard, ActorPriorSaid, ActorRelationshipInput } from '../../domain/actor-context.js';
-import type { StageParticipant, StageReach, StageScene, StageSpokenCutInput } from '../../domain/actor-stage.js';
+import type { ActorKnowledgeInput, ActorPerception, ActorPriorHeard, ActorPriorSaid, ActorRelationshipInput } from '../../domain/actor-context.js';
+import type { StageParticipant, StageReach, StageScene, StageSceneIdentity, StageSpokenCutInput } from '../../domain/actor-stage.js';
+import { TRIAL_INFLIGHT_MAX_LENGTH } from '../../domain/continuation.js';
+import type { StageTrialSceneSnapshot } from '../../application/trial-scene-snapshot.js';
 import type { CallContext } from '../../application/ports.js';
 import type { RelationshipQueryResult, ActorKnowledgeQueryResult, KnowledgeQueryResult, StatusResult, WritingService } from '../../application/writing-service.js';
 import { checkContinuation } from './continuation-check.js';
@@ -66,12 +68,22 @@ export interface ActorToolOptions {
   }) => ActorStageDeps['runtime'];
 }
 
+interface TrialSceneMeta {
+  readonly snapshot: StageTrialSceneSnapshot;
+  readonly projectDir: string;
+}
+
+interface SceneEntry {
+  readonly projectDir: string | undefined;
+  trial?: TrialSceneMeta;
+}
+
 interface StageEntry {
   stage: ActorStage;
   readonly workspaceKey: string;
   /** 当前工具调用的运行时；材料读取与接点复核都用它，避免沿用旧调用的取消信号。 */
   current: ToolRuntime | undefined;
-  readonly scenes: Map<string, { readonly projectDir: string | undefined }>;
+  readonly scenes: Map<string, SceneEntry>;
 }
 
 function mapKnowledge(result: KnowledgeQueryResult): readonly ActorKnowledgeInput[] {
@@ -105,20 +117,54 @@ function mapRelationships(result: RelationshipQueryResult): readonly ActorRelati
   });
 }
 
+const trialInflightBoundaryNote = '阅读边界：这是上一版主笔留下的在途原文，不是世界确证，也不等同于本场进度；不投演员、不自动改变现场。若发现本场会跳过这一刻，可在派发前用原绑定 withdraw 后重新 open，无需读者重选；不要替人物做选择、断定动作已完成、把沉默当回应或替主笔认定已经解决。';
+
+/** 只认结构完整的 {quote, offset}；异常结构按未知处理，不把 undefined 或对象拼进主笔提示。 */
+function trialInflightMarkOf(value: unknown): { readonly quote: string; readonly offset: number } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).length !== 2 || !Object.hasOwn(record, 'quote') || !Object.hasOwn(record, 'offset')) return undefined;
+  const quote = record.quote;
+  const offset = record.offset;
+  if (typeof quote !== 'string' || quote.trim().length === 0 || quote.length > TRIAL_INFLIGHT_MAX_LENGTH) return undefined;
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) return undefined;
+  return { quote, offset };
+}
+
 function renderActorStage(value: DshJsonValue): DshContentBlock[] {
   const result = value as unknown as Record<string, unknown>;
-  if (result.ok === false) return renderFailure(result);
+  if (result.ok === false) {
+    const blocks = renderFailure(result);
+    if (typeof result.requestsSent !== 'boolean') return blocks;
+    const first = blocks[0]?.text ?? '';
+    const note = result.requestsSent === true
+      ? '本次演员请求已经发出；回包已丢弃，不冒称请求从未发出。'
+      : '本次未发出演员请求。';
+    return [{ type: 'text', text: `${first}\n${note}` }];
+  }
   const action = String(result.action ?? '');
   const lines: (string | undefined)[] = [];
   const scene = result.scene as Record<string, unknown> | undefined;
+  const trialScene = scene !== undefined && (scene.kind === 'stage-trial-bind' || scene.trialBinding !== undefined);
   if (scene !== undefined) {
     const predecessor = scene.predecessor as Record<string, unknown> | undefined;
-    lines.push('演员场次（候选只给主写手，不写正式记录）',
-      `场景：${String(scene.sceneId)} · 第 ${String(scene.beat)} 拍`,
-      scene.registered === true
-        ? `接点：作品 ${String(scene.projectId)} · 支线 ${String(scene.branchId)} · 任务 ${String(scene.continuationId)} · 前章第 ${String(predecessor?.order)} 章（${String(predecessor?.revisionId)}）`
-        : '接点：未登记首章的临时身份（不伪造已登记前章）',
-      `地点：${String(scene.location)}`);
+    if (trialScene) {
+      const trialTaskId = typeof scene.trialTaskId === 'string' && scene.trialTaskId.length > 0
+        ? scene.trialTaskId
+        : '(未报)';
+      lines.push('绑定试读首拍（候选只给主写手，不写正式记录）',
+        `场景：${String(scene.sceneId)} · 第 ${String(scene.beat)} 拍`,
+        `接点：绑定试读 ${trialTaskId} · 作品 ${String(scene.projectId ?? '(未报)')} · 支线 ${String(scene.branchId ?? '(未报)')} · 前章第 ${String(predecessor?.order ?? '(未报)')} 章（${String(predecessor?.revisionId ?? '(未报)')}）`,
+        `地点：${String(scene.location)}`,
+        '边界：只依据该绑定选中版的逐人说听；本场仅候选、仅一拍，只给候选，不是整套经历，也不声称整套人物经历已就绪。');
+    } else {
+      lines.push('演员场次（候选只给主写手，不写正式记录）',
+        `场景：${String(scene.sceneId)} · 第 ${String(scene.beat)} 拍`,
+        scene.registered === true
+          ? `接点：作品 ${String(scene.projectId)} · 支线 ${String(scene.branchId)} · 任务 ${String(scene.continuationId)} · 前章第 ${String(predecessor?.order)} 章（${String(predecessor?.revisionId)}）`
+          : '接点：未登记首章的临时身份（不伪造已登记前章）',
+        `地点：${String(scene.location)}`);
+    }
     if (scene.withdrawn === true) lines.push('状态：已撤换；旧候选与旧后续都无效。');
     const unresolved = Array.isArray(scene.unresolved) ? scene.unresolved.map(String) : [];
     if (unresolved.length > 0) {
@@ -127,15 +173,31 @@ function renderActorStage(value: DshJsonValue): DshContentBlock[] {
     }
   }
   if (action === 'open') {
-    if (typeof result.priorHeardNote === 'string' && result.priorHeardNote.length > 0) {
+    // 仅成功的绑定试读 open 给主笔看在途原文与阅读边界；其他动作和普通场不回显标注或引文元数据。
+    if (trialScene) {
+      const mark = trialInflightMarkOf(result.trialInflight);
+      lines.push(
+        '',
+        mark === undefined
+          ? '主笔在途原文：未标注（未知）'
+          : `主笔在途原文（非世界确证，不投演员）：「${mark.quote}」`,
+        mark === undefined ? '未标注不代表没有正在发生的事，请以所选版原文为准。' : trialInflightBoundaryNote,
+      );
+    }
+    if (typeof result.priorHeardNote === 'string' && result.priorHeardNote.length > 0 && !trialScene) {
       lines.push(result.priorHeardNote);
     }
     const wake = Array.isArray(result.wake) ? result.wake.map(String) : [];
     const limits = result.limits as Record<string, unknown> | undefined;
     lines.push('', `本场上限：每拍最多唤醒 ${String(limits?.maxConcurrent ?? '(未报)')} 人，最多 ${String(limits?.maxBeats ?? '(未报)')} 拍。超过上限会明确拒绝，不会悄悄删人。`);
     lines.push(`本拍会唤醒：${wake.length === 0 ? '无' : wake.join('、')}`);
-    lines.push('下一步：writing_actor_stage dispatch(sceneId) 收候选；不要自己替人物说话。');
-    lines.push('跨会话续写提醒：接上一刻时，前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；别把已经答过的旧话当成新问题，也不要从前章自动猜事实或把全文塞给角色。');
+    if (trialScene) {
+      lines.push('下一步：仅一次 writing_actor_stage dispatch(sceneId) 收候选；不要自己替人物说话。');
+      lines.push('本场仅一拍、仅候选，不选用、不续场，也不产生说听引用；绑定版旧说听由程序按人投递，不在本回显。');
+    } else {
+      lines.push('下一步：writing_actor_stage dispatch(sceneId) 收候选；不要自己替人物说话。');
+      lines.push('跨会话续写提醒：接上一刻时，前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；别把已经答过的旧话当成新问题，也不要从前章自动猜事实或把全文塞给角色。');
+    }
   }
   const rows = Array.isArray(result.rows) ? result.rows as Record<string, unknown>[] : [];
   if (typeof result.spokenCutsNote === 'string' && result.spokenCutsNote.length > 0) {
@@ -157,6 +219,10 @@ function renderActorStage(value: DshJsonValue): DshContentBlock[] {
         lines.push(`- ${String(row.actor)} · 主动沉默（不是失败）`);
         const note = candidate?.privateNote;
         if (typeof note === 'string') lines.push(`  私下顾虑（只给写手）：${note}`);
+        continue;
+      }
+      if (status === 'unverified') {
+        lines.push(`- ${String(row.actor)} · 回包未核验（不是沉默，不交候选）${row.code === undefined ? '' : ` · ${String(row.code)}`}${row.message === undefined ? '' : `：${String(row.message)}`}`);
         continue;
       }
       lines.push(`- ${String(row.actor)} · ${status}${row.code === undefined ? '' : ` · ${String(row.code)}`}${row.message === undefined ? '' : `：${String(row.message)}`}`);
@@ -211,6 +277,9 @@ function renderActorStage(value: DshJsonValue): DshContentBlock[] {
     lines.push('读者只看正文；这些是后台证据，不写进试读稿。');
   }
   if (action === 'withdraw') lines.push('撤换完成：候选、选用与在途回执全部作废。');
+  if (typeof result.requestsSent === 'boolean') {
+    lines.push('', result.requestsSent === true ? '本次演员请求：已发出。' : '本次演员请求：未发出。');
+  }
   return renderLines(lines);
 }
 
@@ -236,6 +305,94 @@ function hasLongHalfFragment(fragment: string): boolean {
   return false;
 }
 
+const priorSceneOverlapMessage = '开场材料与本绑定旧版说听重叠，且没有本场新来路：旧闻不能冒充当前感知。position 不要重贴旧片段；本场确实又听见时，请用现有 heard 给出符合现场校验的 recognizedFrom，或对该条 perception 显式 reheard=true 标为本场重听。请修正后重试 open；重听标记只表示本场声明的来路，不证明事情确实发生。';
+
+type TrialPriorSceneHeard = {
+  readonly channel: 'heard' | 'half_heard';
+  readonly fragment: string;
+  readonly recognizedFrom?: string;
+};
+
+function trialActorMaterialOf(snapshot: StageTrialSceneSnapshot, actor: string): {
+  readonly said: readonly { readonly text: string }[];
+  readonly heard: readonly TrialPriorSceneHeard[];
+  readonly duplicateHolder: boolean;
+} | undefined {
+  if (!Object.hasOwn(snapshot.actors, actor)) return undefined;
+  return snapshot.actors[actor];
+}
+
+/** 旧 heard 片段是否在本人 position 中被明显重贴：长片段按连续包含，短字只在独立成词时命中。 */
+function priorScenePositionOverlap(position: string, oldFragment: string): boolean {
+  if (oldFragment.length === 0) return false;
+  if (hasLongHalfFragment(oldFragment)) return position.includes(oldFragment);
+  return containsStandaloneTerm(position, oldFragment);
+}
+
+/** 当前感知与旧 heard 是否围绕同一片段重叠；短字嵌在较长词里不误伤。 */
+function priorScenePerceptionOverlap(claim: string, oldFragment: string): boolean {
+  if (oldFragment.length === 0) return false;
+  if (hasLongHalfFragment(oldFragment)) {
+    if (claim.includes(oldFragment)) return true;
+    return hasLongHalfFragment(claim) && oldFragment.includes(claim);
+  }
+  return claim === oldFragment || containsStandaloneTerm(claim, oldFragment);
+}
+
+/** 与 openStageScene 的现场认源校验同义：只有 saw/heard、非本人、在场且未被 visibleTo 遮住才算有效新来路。 */
+function trialRecognizedFromUsable(
+  participants: readonly StageParticipant[],
+  holder: string,
+  channel: string,
+  recognizedFrom: string | undefined,
+): boolean {
+  if (recognizedFrom === undefined || (channel !== 'heard' && channel !== 'saw')) return false;
+  if (recognizedFrom === holder) return false;
+  const source = participants.find(participant => participant.holder === recognizedFrom);
+  if (source === undefined) return false;
+  if (source.visibleTo !== undefined && !source.visibleTo.includes(holder)) return false;
+  return true;
+}
+
+/**
+ * 绑定首拍的开场重放核对：旧 heard 只能作为 priorScene 旧闻，不能无新来路地冒充当前 position/perception。
+ * 只有当前 channel=heard 且带有效 recognizedFrom 或 reheard=true，才算“本场又听见一遍”；
+ * 无新来路的整句/片段/半句重放、position 重贴，以及用 saw 等其它渠道给旧听闻补新说法一律拒绝。
+ * 非法标记仍交给 openStageScene 的既有现场校验报精确参数错误，不在这里抢错。
+ */
+function trialPriorSceneReplayOverlap(
+  snapshot: StageTrialSceneSnapshot,
+  participants: readonly StageParticipant[],
+  perceptions: readonly ActorPerception[],
+): boolean {
+  for (const participant of participants) {
+    if (participant.position === undefined) continue;
+    const material = trialActorMaterialOf(snapshot, participant.holder);
+    if (material === undefined) continue;
+    for (const heard of material.heard) {
+      if (priorScenePositionOverlap(participant.position, heard.fragment)) return true;
+    }
+  }
+  for (const perception of perceptions) {
+    const material = trialActorMaterialOf(snapshot, perception.holder);
+    if (material === undefined) continue;
+    for (const heard of material.heard) {
+      if (!priorScenePerceptionOverlap(perception.fragment, heard.fragment)) continue;
+      // 本场重新听见：当前必须是 heard，并带有效 recognizedFrom 或显式 reheard=true。
+      if (perception.channel === 'heard' && (perception.recognizedFrom !== undefined || perception.reheard === true)) continue;
+      // 非 heard 渠道即使带了看似有效的 recognizedFrom（例如 saw），也不能把旧听闻说成新来路。
+      if (perception.channel !== 'heard'
+        && trialRecognizedFromUsable(participants, perception.holder, perception.channel, perception.recognizedFrom)) {
+        return true;
+      }
+      // 其余非法标记（如 half_heard 带来源、reheard 用在非 heard）交给既有现场校验拒绝。
+      if (perception.recognizedFrom !== undefined || perception.reheard === true) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 创建演员工具与清理句柄。只有 characterStage 显式开启时才安装。
  * @param options 上下文、演员预设与限额。
@@ -249,6 +406,16 @@ export function createActorTool(options: ActorToolOptions): { readonly tool: Dsh
     const value = row.recognizedFrom;
     if (value === undefined || value === '') return undefined;
     if (typeof value !== 'string') throw new ToolArgsError('recognizedFrom 必须是字符串');
+    return value;
+  };
+  const trialTaskIdArg = (parsedArgs: Record<string, unknown>): string | undefined => {
+    if (!Object.hasOwn(parsedArgs, 'trialTaskId')) return undefined;
+    const value = parsedArgs.trialTaskId;
+    // 试读工具的所有动作共用一份 schema。未使用的绑定号可能是精确空串，不能当作真实身份。
+    if (value === undefined || (options.stageTrialOnly === true && value === '')) return undefined;
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new ToolArgsError('trialTaskId 必须是非空字符串；不能用空白、首章或普通续写任务号替代绑定号');
+    }
     return value;
   };
   const reheardArg = (row: Record<string, unknown>): boolean | undefined => {
@@ -290,6 +457,28 @@ export function createActorTool(options: ActorToolOptions): { readonly tool: Dsh
   function materialsFor(entry: StageEntry): ActorMaterialPort {
     return {
       async load({ scene, actor }) {
+        const trialBound = scene.kind === 'stage-trial-bind' || scene.trialBinding !== undefined;
+        if (trialBound) {
+          const meta = entry.scenes.get(scene.sceneId);
+          const snapshot = meta?.trial?.snapshot;
+          if (snapshot === undefined) {
+            return { ok: false, code: 'stage_trial_material_unavailable', message: '绑定试读材料已失效或已清理；未读取来源，也未请求演员' };
+          }
+          const material = trialActorMaterialOf(snapshot, actor);
+          if (material === undefined) {
+            return { ok: false, code: 'stage_trial_actor_material_missing', message: '绑定试读没有该人物的材料视图；未请求演员' };
+          }
+          if (material.duplicateHolder) {
+            return { ok: false, code: 'stage_trial_actor_speech_conflict', message: '该人物在旧版同一发言中有重复听闻记录；只停该人本次请求，未交出旧材料' };
+          }
+          // 只读开场时冻结的同一份逐人视图；不按人重新读盘，也不查询正式知识、旧交接或当前写手材料。
+          return {
+            ok: true,
+            knowledge: [],
+            relationships: [],
+            priorScene: { said: material.said, heard: material.heard },
+          };
+        }
         if (!scene.registered) return { ok: true, knowledge: [], relationships: [] };
         const runtime = entry.current;
         if (runtime === undefined) return { ok: false, code: 'material_unavailable', message: '当前没有可用的工具调用上下文' };
@@ -339,6 +528,124 @@ export function createActorTool(options: ActorToolOptions): { readonly tool: Dsh
     };
   }
 
+  async function openBoundTrialScene(
+    runtime: ToolRuntime,
+    entry: StageEntry,
+    input: { readonly trialTaskId: string; readonly projectDir?: string; readonly sceneRaw: unknown },
+  ): Promise<unknown> {
+    const sceneRaw = input.sceneRaw;
+    if (typeof sceneRaw !== 'object' || sceneRaw === null || Array.isArray(sceneRaw)) throw new ToolArgsError('scene 必须是对象');
+    const scene = sceneRaw as Record<string, unknown>;
+    const allowedScene = new Set(['location', 'viewpoint', 'participants', 'perceptions', 'reach', 'unresolved']);
+    if (Object.keys(scene).some(key => !allowedScene.has(key))) {
+      throw new ToolArgsError('绑定试读首拍只接受原有现场字段；不能自填 priorScene、旧说听、卡、版、哈希或上场来源');
+    }
+    const allowedParticipant = new Set(['holder', 'feedback', 'position', 'visibleTo']);
+    const allowedPerception = new Set(['holder', 'channel', 'fragment', 'basis', 'recognizedFrom', 'reheard']);
+    const participants = optionalArray(scene, 'participants').map((item, index) => {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) throw new ToolArgsError(`participants[${String(index)}] 必须是对象`);
+      const row = item as Record<string, unknown>;
+      if (Object.keys(row).some(key => !allowedParticipant.has(key))) {
+        throw new ToolArgsError(`participants[${String(index)}] 只接受 holder/feedback/position/visibleTo；不能夹带旧材料或版本字段`);
+      }
+      const explicitVisibleTo = Object.hasOwn(row, 'visibleTo') ? row.visibleTo : undefined;
+      if (explicitVisibleTo !== undefined) {
+        if (!Array.isArray(explicitVisibleTo) || explicitVisibleTo.length > 8
+          || !explicitVisibleTo.every(name => typeof name === 'string' && name.trim().length > 0)) {
+          throw new ToolArgsError('participants[].visibleTo 必须是非空人物姓名数组；空数组表示谁都看不见');
+        }
+      }
+      return {
+        holder: requiredString(row, 'holder'),
+        feedback: requiredString(row, 'feedback') as StageParticipant['feedback'],
+        ...(optionalString(row, 'position') === undefined ? {} : { position: optionalString(row, 'position') as string }),
+        ...(explicitVisibleTo === undefined ? {} : { visibleTo: [...explicitVisibleTo] as string[] }),
+      };
+    });
+    if (participants.length === 0 || participants.length > 8) {
+      return { action: 'open', ok: false, code: 'stage_scene_invalid', message: '这一拍要有 1–8 位在场人物' };
+    }
+    const perceptions = optionalArray(scene, 'perceptions').map((item, index) => {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) throw new ToolArgsError(`perceptions[${String(index)}] 必须是对象`);
+      const row = item as Record<string, unknown>;
+      if (Object.keys(row).some(key => !allowedPerception.has(key))) {
+        throw new ToolArgsError(`perceptions[${String(index)}] 只接受 holder/channel/fragment/basis/recognizedFrom/reheard；不能夹带旧材料或版本字段`);
+      }
+      const recognizedFrom = recognizedFromArg(row);
+      const reheard = reheardArg(row);
+      return {
+        holder: requiredString(row, 'holder'),
+        channel: requiredString(row, 'channel'),
+        fragment: requiredString(row, 'fragment'),
+        basis: requiredString(row, 'basis'),
+        ...(recognizedFrom === undefined ? {} : { recognizedFrom }),
+        ...(reheard === undefined ? {} : { reheard }),
+      };
+    });
+    const location = requiredString(scene, 'location');
+    const viewpoint = optionalString(scene, 'viewpoint');
+    const reach = reachArg(scene);
+    const unresolved = optionalStringArray(scene, 'unresolved');
+    const service = createService(runtime, true);
+    const callCtx = await callContext(runtime);
+    const actors = [...new Set(participants.map(participant => participant.holder))];
+    const read = await service.readStageTrialSceneSnapshot(callCtx, {
+      ...(input.projectDir === undefined ? {} : { projectDir: input.projectDir }),
+      trialTaskId: input.trialTaskId,
+      actors,
+    });
+    if (read.ok !== true) return { action: 'open', ...read };
+    const snapshot = read.snapshot;
+    if (participants.some(participant => trialActorMaterialOf(snapshot, participant.holder) === undefined)) {
+      return { action: 'open', ok: false, code: 'stage_trial_material_unavailable', message: '绑定试读没有生成完整的逐人材料视图；未建场、未请求演员' };
+    }
+    if (trialPriorSceneReplayOverlap(snapshot, participants, perceptions as unknown as ActorPerception[])) {
+      return { action: 'open', ok: false, code: 'stage_prior_heard_overlap', message: priorSceneOverlapMessage };
+    }
+    const identity: Omit<StageSceneIdentity, 'sceneId'> = {
+      kind: 'stage-trial-bind',
+      sessionId: runtime.agent.session.id,
+      workspaceKey: callCtx.workspace.rootDisplay,
+      registered: false,
+      opening: false,
+      projectId: snapshot.projectId,
+      branchId: snapshot.branchId,
+      predecessor: {
+        chapterId: snapshot.predecessor.chapterId,
+        revisionId: snapshot.predecessor.revisionId,
+        order: snapshot.predecessor.order,
+      },
+      trialBinding: {
+        trialTaskId: snapshot.trialTaskId,
+        projectDir: snapshot.projectDir,
+        sourceContinuationId: snapshot.sourceContinuationId,
+        versionId: snapshot.versionId,
+        previewId: snapshot.previewId,
+        draftId: snapshot.draftId,
+        reviewId: snapshot.reviewId,
+        textSha256: snapshot.textSha256,
+      },
+    };
+    const opened = entry.stage.open(identity, {
+      location,
+      ...(viewpoint === undefined ? {} : { viewpoint }),
+      participants,
+      ...(reach === undefined ? {} : { reach }),
+      ...(perceptions.length === 0 ? {} : { perceptions }),
+      ...(unresolved.length === 0 ? {} : { unresolved }),
+    } as Parameters<ActorStage['open']>[1]);
+    if (opened.ok === true) {
+      entry.scenes.set(opened.scene.sceneId, {
+        projectDir: snapshot.projectDir,
+        trial: { snapshot, projectDir: snapshot.projectDir },
+      });
+      // 仅成功建场后把选中审核的在途原文作为本次主笔返回的独立顶层字段；不写进 scene/trialBinding，失败不返回。
+      const mark = trialInflightMarkOf(snapshot.trialInflight);
+      if (mark !== undefined) return { ...opened, trialInflight: mark };
+    }
+    return opened;
+  }
+
   async function verifyOpeningTarget(
   service: WritingService,
   callCtx: CallContext,
@@ -375,11 +682,29 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
     const runtime = entry.current;
     if (runtime === undefined) return { ok: false, code: 'stage_runtime_unavailable', message: '当前没有可用的工具调用上下文' };
     const callCtx = await callContext(runtime);
+    const meta = entry.scenes.get(scene.sceneId);
+    const trialBound = scene.kind === 'stage-trial-bind' || scene.trialBinding !== undefined;
     if (callCtx.workspace.rootDisplay !== scene.workspaceKey) {
+      if (trialBound) entry.scenes.delete(scene.sceneId);
       return { ok: false, code: 'stage_workspace_changed', message: '会话已换到别的工作区；旧场景与候选不再有效' };
     }
-    const meta = entry.scenes.get(scene.sceneId);
     const service = createService(runtime, options.stageTrialOnly === true);
+    if (trialBound) {
+      const trialMeta = meta?.trial;
+      if (trialMeta === undefined) {
+        return { ok: false, code: 'stage_trial_material_unavailable', message: '绑定试读场景材料已失效或已清理；旧场不继续，不退回普通路径' };
+      }
+      const rechecked = await service.recheckStageTrialSceneSnapshot(callCtx, {
+        projectDir: trialMeta.projectDir,
+        expected: trialMeta.snapshot,
+      });
+      if (rechecked.ok !== true) {
+        // 失效即清掉本场逐人材料；旧候选、旧请求一律不再交出。
+        entry.scenes.delete(scene.sceneId);
+        return { ok: false, code: rechecked.code, message: rechecked.message };
+      }
+      return { ok: true };
+    }
     if (!scene.registered) return verifyOpeningTarget(service, callCtx, meta?.projectDir);
     const status = await service.status(callCtx, {
       ...(meta?.projectDir === undefined ? {} : { projectDir: meta.projectDir }),
@@ -433,9 +758,29 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
         timeoutMs: options.timeoutMs,
         ...(options.stageTrialOnly === true ? { actorBoundary: STAGE_ACTOR_BOUNDARY, actorOutputSchema: STAGE_ACTOR_OUTPUT_SCHEMA } : {}),
       });
+    const baseMaterials = materialsFor(entry);
+    const injectedMaterials = options.materials;
+    const materials: ActorMaterialPort = injectedMaterials === undefined ? baseMaterials : {
+      async load(input) {
+        const trialBound = input.scene.kind === 'stage-trial-bind' || input.scene.trialBinding !== undefined;
+        // 普通场保留测试夹具的完整替换语义；绑定场旧说听只能来自开场快照，注入材料只补 knowledge/relationships/atCut。
+        if (!trialBound) return injectedMaterials.load(input);
+        const base = await baseMaterials.load(input);
+        if (!base.ok) return base;
+        const injected = await injectedMaterials.load(input);
+        if (!injected.ok) return injected;
+        return {
+          ok: true,
+          knowledge: injected.knowledge,
+          relationships: injected.relationships,
+          ...(injected.atCut === undefined ? {} : { atCut: injected.atCut }),
+          ...(base.priorScene === undefined ? {} : { priorScene: base.priorScene }),
+        };
+      },
+    };
     const deps: ActorStageDeps = {
       runtime: native,
-      materials: options.materials ?? materialsFor(entry),
+      materials,
       now: () => new Date().toISOString(),
       maxConcurrent: options.maxConcurrent,
       timeoutMs: options.timeoutMs,
@@ -451,7 +796,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
 
   const baseActorToolDescription = '按需唤醒独立人物演员（需预设显式开启；默认不可用）。open 冻结本拍地点、在场者与逐人可感知片段；visibleTo 表示哪些其他在场者能察觉此人（不是此人看见谁），省略=默认可察觉、显式空数组=没人能察觉；把本人写进来只去掉这条冗余自指，不会扩大别人的可见范围。每拍最多唤醒人数以 open 返回的 limits.maxConcurrent 为准，超过会明确拒绝，不会悄悄删人。dispatch 只唤醒 feedback=now 的人，每人单独一次隔离子会话，交回一项发言/动作/另一种走法/沉默；select 由主写手选用，privateNote 只给写手；next 只把已选用且本人确实可感知的连续片段投给下一拍；withdraw 撤换整场。候选不是已发生，不写正文、审核、采用或正式索引。失败、超时、取消与沉默分开记录。跨会话续写接上一刻时：前文已写明的本人刚说/做过什么，可在现有 position 中按实交代；不要把已经答过的旧话当新问题。不要从前章自动猜事实，也不要把全文塞给角色。';
   const actorToolDescription = options.stageTrialOnly === true
-    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。'
+    ? baseActorToolDescription + ' 可以把有据、本人能感到的身体、心情、当下牵挂留在本人处境，发生变化后照眼下，不要编旁人心事或指定台词。同一拍可主动插话、先动手、旁听、继续手头事或不理；speak 可用可选 actionText 同刻做本人外显动作。next 的 spokenCuts 只是试演中的发言截断可能，实际是否停下由所取版本决定，不能把完整候选当成已经说完；open.scene.reach 是仅开场使用的有向物理上限，不发给演员、不按表广播。select/next 结果若带 speechRef，是主写手可用的本场说听短引用；只能在 writing_draft 的 speechRetentions 里选择本版关系，不能自填说者、听者、台词、裁切或哈希。仅本模式的 open 另可传 trialTaskId 打开绑定试读首拍：只读取该绑定选中版按人投递的旧说听，与 opening、continuationId 互斥；本场只出一拍候选，select/next/evidence 明确拒绝，不产生 speechRef，也不回传旧材料或完整请求。'
     : baseActorToolDescription;
 
   const tool: DshToolDefinition = {
@@ -463,8 +808,14 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
       required: ['action'],
       properties: {
         action: { type: 'string', enum: [...ACTIONS] },
-        continuationId: { type: 'string', description: 'open：已登记作品用本次 writing_begin 的续写任务' },
+        continuationId: { type: 'string', description: 'open：已登记作品用本次 writing_begin 的续写任务；不能填试读绑定任务号' },
         opening: { type: 'boolean', description: 'open：未登记首章传 true，使用独立临时身份；不能伪造已登记前章' },
+        ...(options.stageTrialOnly === true ? {
+          trialTaskId: {
+            type: 'string',
+            description: '仅 open：已绑定试读底稿的任务号（trialbind-…）；只读取该绑定选中版按人投递的旧说听，与 opening、continuationId 互斥。不能自填 priorScene、旧说听、卡、版、哈希或上场来源。',
+          },
+        } : {}),
         projectDir: { type: 'string', description: '可选：作品目录；默认会话工作区' },
         scene: {
           type: 'object',
@@ -562,12 +913,49 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
       const parsed = argsRecord(args);
       const action = requiredString(parsed, 'action');
       if (!ACTIONS.includes(action as typeof ACTIONS[number])) throw new ToolArgsError('action 必须是 open/dispatch/select/next/withdraw/evidence');
+      const trialTaskId = trialTaskIdArg(parsed);
+      if (trialTaskId !== undefined && action !== 'open') {
+        throw new ToolArgsError('trialTaskId 只能用于 open；其他动作不能带绑定试读参数');
+      }
+      if (trialTaskId !== undefined && options.stageTrialOnly !== true) {
+        throw new ToolArgsError('只有 stage 试读的 open 支持 trialTaskId；普通模式没有绑定试读首拍入口');
+      }
       const runtime = requireRuntime(options.ctx, exec);
       const entry = entryFor(runtime);
       if (action === 'open') {
         const continuationId = optionalString(parsed, 'continuationId');
         const projectDir = optionalString(parsed, 'projectDir');
         const opening = parsed.opening === true;
+        if (trialTaskId !== undefined) {
+          if (opening || continuationId !== undefined) {
+            throw new ToolArgsError('trialTaskId 与 opening、continuationId 只能三选一；绑定试读首拍不能伪造首章或普通续写接点');
+          }
+          const allowedTop = new Set(['action', 'trialTaskId', 'projectDir', 'scene', 'opening', 'continuationId']);
+          // 完整形参调用会补齐其他动作的空槽。只认已声明字段的空值，不能泛化为忽略任意空字段。
+          const emptyLists = new Set(['wake', 'candidateIds', 'views', 'spokenCuts']);
+          if (Object.entries(parsed).some(([key, value]) => {
+            if (allowedTop.has(key)) return false;
+            if (key === 'sceneId') return value !== '';
+            return !emptyLists.has(key) || !Array.isArray(value) || value.length !== 0;
+          })) {
+            throw new ToolArgsError('绑定试读首拍 open 只接受 trialTaskId、projectDir 与原有 scene；不能自填 priorScene、旧说听、卡、版、哈希或上场来源');
+          }
+          if (trialTaskId.length > 200) throw new ToolArgsError('trialTaskId 过长');
+          try {
+            return toJson(await openBoundTrialScene(runtime, entry, {
+              trialTaskId,
+              ...(projectDir === undefined ? {} : { projectDir }),
+              sceneRaw: parsed.scene,
+            }));
+          } catch (error) {
+            if (error instanceof ToolArgsError) throw error;
+            // 读取绑定/来源或建场时的底层异常不外泄路径与堆栈；安全失败且不建场。
+            return toJson({
+              action: 'open', ok: false, code: 'stage_trial_bind_io',
+              message: '读取绑定试读场景失败；未建场、未请求演员',
+            });
+          }
+        }
         if (continuationId === undefined && !opening) {
           throw new ToolArgsError('已登记作品要传 continuationId；未登记首章传 opening:true');
         }
@@ -745,7 +1133,12 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
         ));
       }
       if (action === 'withdraw') {
-        return toJson(await entry.stage.withdraw(runtime.agent.session.id, sceneId));
+        const withdrawn = await entry.stage.withdraw(runtime.agent.session.id, sceneId);
+        if (withdrawn.ok === true) {
+          const meta = entry.scenes.get(sceneId);
+          if (meta?.trial !== undefined) entry.scenes.delete(sceneId);
+        }
+        return toJson(withdrawn);
       }
       return toJson(await entry.stage.evidence(runtime.agent.session.id, sceneId));
     },

@@ -318,6 +318,17 @@ export interface ReviewFinding {
   readonly note: string;
 }
 
+/**
+ * 试读在途原文：主笔从冻结正文中摘取的一处唯一连续原文。
+ * 只代表上一版主笔的判断，不是世界事实，也不等同于本场进度。
+ */
+export interface TrialInflightMark {
+  /** 换行规范为 LF 后的原文；不 trim，不改标点。 */
+  readonly quote: string;
+  /** 规范化冻结正文中从 0 起的 JS UTF-16 偏移，等于该引文唯一出现处。 */
+  readonly offset: number;
+}
+
 /** 一次同版审核。 */
 export interface ReviewRecord {
   readonly reviewId: string;
@@ -327,6 +338,8 @@ export interface ReviewRecord {
   readonly summary: string;
   readonly findings: readonly ReviewFinding[];
   readonly reviewedAt: string;
+  /** 仅 stage 试读审核可选：本版收尾仍在发生的一处原文；无标注省略。 */
+  readonly trialInflight?: TrialInflightMark;
 }
 
 /** 审核请求（模型给出，程序核对原句与版本）。 */
@@ -335,6 +348,8 @@ export interface ReviewRequest {
   readonly verdict: 'pass' | 'blocked';
   readonly summary: string;
   readonly findings: readonly ReviewFinding[];
+  /** 仅 stage 试读：可选的一段唯一连续原文；缺省或精确空串按未标注处理。 */
+  readonly trialInflight?: string;
 }
 
 /** 审核校验失败。 */
@@ -344,12 +359,160 @@ export type ReviewValidation =
     readonly verdict: 'pass' | 'blocked';
     readonly summary: string;
     readonly findings: readonly ReviewFinding[];
+    readonly trialInflight?: TrialInflightMark;
   }
   | {
     readonly ok: false;
-    readonly code: 'empty_summary' | 'verdict_mismatch' | 'quote_not_found' | 'invalid_finding';
+    readonly code:
+      | 'empty_summary'
+      | 'verdict_mismatch'
+      | 'quote_not_found'
+      | 'invalid_finding'
+      | 'trial_inflight_invalid'
+      | 'trial_inflight_too_long'
+      | 'trial_inflight_not_found'
+      | 'trial_inflight_ambiguous';
     readonly message: string;
   };
+
+/** 试读在途原文引文上限（JS UTF-16 单元）。 */
+export const TRIAL_INFLIGHT_MAX_LENGTH = 160;
+
+/** 试读在途原文输入解析结果：未标注、有效标注或可重试的拒绝。 */
+export type TrialInflightParse =
+  | { readonly kind: 'unmarked' }
+  | { readonly kind: 'marked'; readonly mark: TrialInflightMark }
+  | {
+    readonly kind: 'invalid';
+    readonly code: 'trial_inflight_invalid' | 'trial_inflight_too_long' | 'trial_inflight_not_found' | 'trial_inflight_ambiguous';
+    readonly message: string;
+  };
+
+/** 只规范换行（CRLF/CR→LF），不 trim、不改标点，用于试读在途原文匹配。 */
+export function normalizeTrialInflightText(text: string): string {
+  return text.replace(/\r\n?/gu, '\n');
+}
+
+/** 在规范化正文中查引文：唯一、缺失或重复（重叠也计重复，不默认第一处）。 */
+function findTrialInflightOccurrence(body: string, quote: string): 'missing' | 'ambiguous' | { readonly index: number } {
+  let first = -1;
+  let count = 0;
+  let from = 0;
+  while (from <= body.length - quote.length) {
+    const index = body.indexOf(quote, from);
+    if (index < 0) break;
+    count += 1;
+    if (count === 1) first = index;
+    if (count > 1) return 'ambiguous';
+    from = index + 1;
+  }
+  return count === 0 ? 'missing' : { index: first };
+}
+
+/**
+ * 校验主笔提交的 trialInflight：缺省、undefined、精确空串按未标注；其余按固定口径检查。
+ * 不 trim 后匹配；失败消息不回显引文、路径或栈。
+ */
+export function parseTrialInflightInput(draftText: string, value: unknown): TrialInflightParse {
+  if (value === undefined || value === '') return { kind: 'unmarked' };
+  if (typeof value !== 'string') {
+    return {
+      kind: 'invalid',
+      code: 'trial_inflight_invalid',
+      message: 'trialInflight 只能是一段连续原文的非空白字符串；不接受数组、对象、偏移、备注、哈希或确认字段，可省略（本次未写审核）。',
+    };
+  }
+  const quote = normalizeTrialInflightText(value);
+  if (quote.trim().length === 0) {
+    return {
+      kind: 'invalid',
+      code: 'trial_inflight_invalid',
+      message: 'trialInflight 不能是空白字符串；请给出一段非空连续原文，或省略不标注（本次未写审核）。',
+    };
+  }
+  if (quote.length > TRIAL_INFLIGHT_MAX_LENGTH) {
+    return {
+      kind: 'invalid',
+      code: 'trial_inflight_too_long',
+      message: 'trialInflight 引文最长 160 个 JS UTF-16 单元；请缩短为唯一的一段连续原文，或省略不标注（本次未写审核）。',
+    };
+  }
+  const found = findTrialInflightOccurrence(normalizeTrialInflightText(draftText), quote);
+  if (found === 'missing') {
+    return {
+      kind: 'invalid',
+      code: 'trial_inflight_not_found',
+      message: 'trialInflight 引文没有原样出现在该版冻结正文中；请核对后扩大引文（换成更长的连续原文）或省略不标注（本次未写审核）。',
+    };
+  }
+  if (found === 'ambiguous') {
+    return {
+      kind: 'invalid',
+      code: 'trial_inflight_ambiguous',
+      message: 'trialInflight 引文在该版冻结正文中出现不止一次（重叠也计重复）；请扩大引文到唯一的一段连续原文，或省略不标注（本次未写审核）。',
+    };
+  }
+  return { kind: 'marked', mark: { quote, offset: found.index } };
+}
+
+function storedTrialInflightInvalid(
+  code: 'trial_inflight_invalid' | 'trial_inflight_too_long' | 'trial_inflight_not_found' | 'trial_inflight_ambiguous',
+  message: string,
+): TrialInflightParse {
+  return { kind: 'invalid', code, message };
+}
+
+/**
+ * 严格校验已保存审核上的 trialInflight：形状精确（仅 quote/offset）、类型正确、范围、唯一原文与偏移一致。
+ * 旧审核无该字段按未标注；任何损坏都不当作旧版放过。
+ */
+export function parseStoredTrialInflight(draftText: string, value: unknown): TrialInflightParse {
+  if (value === undefined) return { kind: 'unmarked' };
+  const record = typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+  if (record === undefined) {
+    return storedTrialInflightInvalid('trial_inflight_invalid', '试读卡的审核标注结构或偏移无效；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  const keys = Object.keys(record).sort();
+  if (keys.length !== 2 || keys[0] !== 'offset' || keys[1] !== 'quote') {
+    return storedTrialInflightInvalid('trial_inflight_invalid', '试读卡的审核标注结构或偏移无效；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  const quoteRaw = record.quote;
+  const offsetRaw = record.offset;
+  if (typeof quoteRaw !== 'string' || typeof offsetRaw !== 'number' || !Number.isSafeInteger(offsetRaw) || offsetRaw < 0) {
+    return storedTrialInflightInvalid('trial_inflight_invalid', '试读卡的审核标注结构或偏移无效；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  const quote = normalizeTrialInflightText(quoteRaw);
+  if (quote.trim().length === 0) {
+    return storedTrialInflightInvalid('trial_inflight_invalid', '试读卡的审核标注为空白原文；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  if (quote.length > TRIAL_INFLIGHT_MAX_LENGTH) {
+    return storedTrialInflightInvalid('trial_inflight_too_long', '试读卡的审核标注超过 160 个 JS UTF-16 单元；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  const found = findTrialInflightOccurrence(normalizeTrialInflightText(draftText), quote);
+  if (found === 'missing') {
+    return storedTrialInflightInvalid('trial_inflight_not_found', '试读卡的审核标注原文不在该版冻结正文中；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  if (found === 'ambiguous') {
+    return storedTrialInflightInvalid('trial_inflight_ambiguous', '试读卡的审核标注原文在该版冻结正文中不唯一；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  if (found.index !== offsetRaw) {
+    return storedTrialInflightInvalid('trial_inflight_invalid', '试读卡的审核标注偏移与原句唯一位置不一致；未把它当作旧版放过，未显示内容（未改接）。');
+  }
+  return { kind: 'marked', mark: { quote, offset: found.index } };
+}
+
+/** 试读回执校验值的固定输入（UTF-8）：版本、版本号与选中标注。 */
+export function trialInflightSha256Payload(versionId: string, mark: TrialInflightMark | undefined): string {
+  return JSON.stringify(['trial-inflight-v1', versionId, mark === undefined ? null : [mark.offset, mark.quote]]);
+}
+
+/** 两份试读在途原文标注是否完全相同（undefined 仅与 undefined 相同）。 */
+export function sameTrialInflightMark(left: TrialInflightMark | undefined, right: TrialInflightMark | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.quote === right.quote && left.offset === right.offset;
+}
 
 /**
  * 校验审核内容：说明非空、结论与阻断项一致、每条引用都原样出现在该版正文里。
@@ -389,7 +552,17 @@ export function validateReview(draft: DraftRecord, request: ReviewRequest): Revi
   if (request.verdict === 'blocked' && blocking === 0) {
     return { ok: false, code: 'verdict_mismatch', message: '结论为阻断时必须至少给出一条阻断问题' };
   }
-  return { ok: true, verdict: request.verdict, summary, findings };
+  const inflight = parseTrialInflightInput(draft.text, request.trialInflight);
+  if (inflight.kind === 'invalid') {
+    return { ok: false, code: inflight.code, message: inflight.message };
+  }
+  return {
+    ok: true,
+    verdict: request.verdict,
+    summary,
+    findings,
+    ...(inflight.kind === 'marked' ? { trialInflight: inflight.mark } : {}),
+  };
 }
 
 /** 试稿回执：证明这一版正文被交付给作者看过，但不是采用授权。 */
@@ -404,6 +577,8 @@ export interface PreviewRecord {
   readonly plan?: PreviewPlan;
   /** 仅 stage 试读新产出的已通过试读：持久、可复核的版本来源标识。 */
   readonly trialSource?: StageTrialPreviewSource;
+  /** 仅新生成且带 trialSource 的 stage 试读回执：选中审核在途原文标注（含未标注）的稳定校验值；旧卡省略。 */
+  readonly trialInflightSha256?: string;
   /** 仅 stage 试读：同一 versionId 的一份有效实说/实听记录（两张卡共用）。 */
   readonly stageSpeech?: StageTrialSpeechVersionRecord;
 }

@@ -241,8 +241,8 @@ test('结果待核对且预览仍在时，当场显示核对入口，只发 reco
 test('正式发布包不含测试开关，恢复入口文案为「核对结果」', async () => {
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(manifest.name, '@local/dsh-writing');
-  // 0.2.41 增加绑定版按人说听只读提取；正式卡 UI 不变。
-  assert.equal(manifest.version, '0.2.41');
+  // 0.2.42 增加绑定版首拍；正式卡 UI 不变。
+  assert.equal(manifest.version, '0.2.43');
   const client = await readFile(new URL('../client.js', import.meta.url), 'utf8');
   assert.ok(client.includes('核对结果'));
   assert.ok(!client.includes('恢复结果（测试）'));

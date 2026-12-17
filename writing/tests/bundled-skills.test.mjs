@@ -97,8 +97,8 @@ test('打出的包解到两个位置后，三个重点技能都从各自包内�
   assert.notEqual(left.pkgRoot, right.pkgRoot);
   for (const side of [left, right]) {
     const manifest = JSON.parse(await readFile(join(side.pkgRoot, 'package.json'), 'utf8'));
-    // 0.2.41 增加绑定版按人说听只读提取；随包技能不变。
-    assert.equal(manifest.version, '0.2.41');
+    // 0.2.42 增加绑定版首拍；随包技能不变。
+    assert.equal(manifest.version, '0.2.43');
     assert.equal(side.registered.length, 10, '包内十个技能都应注册');
     assert.ok(side.registeredTools.includes('writing_opening_trial'));
     assert.match(side.patch, /openingTrial: true/u);

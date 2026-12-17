@@ -12,6 +12,7 @@
 
 import { ACTOR_CUT_NOTE } from './actor-cut.js';
 import type { StageHandoffHeard } from './stage-handoff.js';
+import type { StageTrialActorSpeechMaterial } from './stage-speech.js';
 
 /** 记忆渠道；与人物所知记录的 acquisition 同名。 */
 export type ActorMemoryChannel = 'witnessed' | 'heard' | 'told' | 'guessed' | 'misbelieved' | 'unknown';
@@ -100,6 +101,32 @@ export interface ActorPriorSaid {
   readonly text: string;
 }
 
+/**
+ * 绑定试读首拍的旧说听输入：与同版说听投影同形，逐条保留每次有效发言的肯定项（未计数）。
+ * 只含本人这一侧；不携带 holder/speaker、听众名单、状态或版本/路径。
+ */
+export type ActorPriorSceneInput = StageTrialActorSpeechMaterial;
+
+/** 绑定试读首拍的旧说：按精确原文分组，times 为不同有效发言中的次数。 */
+export interface ActorPriorSceneSaid {
+  readonly text: string;
+  readonly times: number;
+}
+
+/** 绑定试读首拍的旧听：按 channel、fragment、本人实际认源（含缺省）三元组分组计数。 */
+export interface ActorPriorSceneHeard {
+  readonly channel: 'heard' | 'half_heard';
+  readonly fragment: string;
+  readonly recognizedFrom?: string;
+  readonly times: number;
+}
+
+/** 绑定试读首拍的旧说听：两桶都空时整个字段省略；只要有一项，said 与 heard 两个数组都出现。 */
+export interface ActorPriorScene {
+  readonly said: readonly ActorPriorSceneSaid[];
+  readonly heard: readonly ActorPriorSceneHeard[];
+}
+
 /** 发给一位演员的完整材料包。 */
 export interface ActorPacket {
   readonly version: 1;
@@ -125,6 +152,8 @@ export interface ActorPacket {
   readonly priorHeard?: readonly ActorPriorHeard[];
   /** 指定旧任务里本人明确说过的原话；只给说者，不等于事实或当前信念。 */
   readonly priorSaid?: readonly ActorPriorSaid[];
+  /** 仅绑定试读首拍：本人此前那一版里确实说过的与确实听见的（按人分别计数）；不是整套经历。 */
+  readonly priorScene?: ActorPriorScene;
   /** 本人实际可感知的片段，按发生顺序；不带写手的私有依据说明。 */
   readonly perceived: readonly {
     readonly channel: ActorPerception['channel'];
@@ -168,6 +197,8 @@ export interface ActorPacketInput {
   readonly priorHeard?: readonly ActorPriorHeard[];
   /** 仅 stage 已登记续写从指定旧任务取出的本人旧话。 */
   readonly priorSaid?: readonly ActorPriorSaid[];
+  /** 仅绑定试读首拍：本人旧说听肯定项（逐条一次有效发言）；普通/首章路径省略。 */
+  readonly priorScene?: ActorPriorSceneInput;
   readonly perceptions?: readonly ActorPerception[];
   /** 只含本人、且已用于当前有效拍转送的外显言行；由应用层按拍次顺序追加。 */
   readonly ownOutward?: readonly ActorOwnOutward[];
@@ -187,6 +218,74 @@ function textValue(value: unknown, max: number): string | undefined {
 
 function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
   return typeof value === 'string' && allowed.includes(value as T) ? value as T : fallback;
+}
+
+/**
+ * 把绑定首拍的逐条旧说听聚成按人计数的两桶。
+ * - said 按精确 text 分组；heard 按 (channel, fragment, recognizedFrom 含缺省) 三元组分组；
+ * - times 是不同有效发言中的记录次数（一次有效发言只算一次），保留首次出现顺序；
+ * - 不按 memories/priorHeard 去重，不补名、不改频道、不补尾句/时点/信念；
+ * - 两桶都空时整字段省略；只要有一项，said 与 heard 都出现。
+ */
+function aggregatePriorScene(input: ActorPriorSceneInput | undefined): ActorPriorScene | undefined {
+  const raw: unknown = input;
+  if (raw === undefined || raw === null || typeof raw !== 'object') return undefined;
+  const record = raw as { readonly said?: unknown; readonly heard?: unknown };
+  const saidItems: readonly unknown[] = Array.isArray(record.said) ? record.said : [];
+  const heardItems: readonly unknown[] = Array.isArray(record.heard) ? record.heard : [];
+  const said: ActorPriorSceneSaid[] = [];
+  const saidAt = new Map<string, number>();
+  for (const item of saidItems) {
+    if (item === null || typeof item !== 'object') continue;
+    const { text } = item as { readonly text?: unknown };
+    if (typeof text !== 'string' || text.length === 0 || text.length > 600 || text.trim().length === 0) continue;
+    const index = saidAt.get(text);
+    if (index === undefined) {
+      saidAt.set(text, said.length);
+      said.push({ text, times: 1 });
+      continue;
+    }
+    const existing = said[index];
+    if (existing !== undefined) said[index] = { text: existing.text, times: existing.times + 1 };
+  }
+  const heard: ActorPriorSceneHeard[] = [];
+  const heardAt = new Map<string, number>();
+  for (const item of heardItems) {
+    if (item === null || typeof item !== 'object') continue;
+    const { channel, fragment, recognizedFrom: rawFrom } = item as {
+      readonly channel?: unknown; readonly fragment?: unknown; readonly recognizedFrom?: unknown;
+    };
+    if (channel !== 'heard' && channel !== 'half_heard') continue;
+    if (typeof fragment !== 'string' || fragment.length === 0 || fragment.length > 600 || fragment.trim().length === 0) continue;
+    // 半听不得补来源；匿名 heard 保留匿名、不改频道。认源只取本人原有的非空来源。
+    const recognizedFrom = channel === 'heard' && typeof rawFrom === 'string'
+      && rawFrom.length > 0 && rawFrom.length <= 80 && rawFrom.trim().length > 0
+      ? rawFrom
+      : undefined;
+    const key = JSON.stringify([channel, fragment, recognizedFrom === undefined ? null : recognizedFrom]);
+    const index = heardAt.get(key);
+    if (index === undefined) {
+      heardAt.set(key, heard.length);
+      heard.push({
+        channel,
+        fragment,
+        ...(recognizedFrom === undefined ? {} : { recognizedFrom }),
+        times: 1,
+      });
+      continue;
+    }
+    const existing = heard[index];
+    if (existing !== undefined) {
+      heard[index] = {
+        channel: existing.channel,
+        fragment: existing.fragment,
+        ...(existing.recognizedFrom === undefined ? {} : { recognizedFrom: existing.recognizedFrom }),
+        times: existing.times + 1,
+      };
+    }
+  }
+  if (said.length === 0 && heard.length === 0) return undefined;
+  return { said, heard };
 }
 
 /**
@@ -301,6 +400,9 @@ export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
     .filter(item => textValue(item.text, 600) !== undefined)
     .map(item => ({ kind: item.kind === 'speak' ? 'said' as const : 'did' as const, text: item.text }));
 
+  // 仅绑定试读首拍会传入 priorScene；普通/首章/旧路径不传，整字段不出现。
+  const priorScene = aggregatePriorScene(input.priorScene);
+
   const perceived: ActorPacket['perceived'][number][] = [];
   for (const item of input.perceptions ?? []) {
     if (item.holder !== input.actor) {
@@ -340,6 +442,7 @@ export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
       relationships,
       ...(priorHeard.length === 0 ? {} : { priorHeard }),
       ...(priorSaid.length === 0 ? {} : { priorSaid }),
+      ...(priorScene === undefined ? {} : { priorScene }),
       perceived,
       ...(ownOutward.length === 0 ? {} : {
         ownOutward: {

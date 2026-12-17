@@ -37,11 +37,14 @@ import {
   nextDraftVersion,
   normalizeDraftText,
   parseStageTrialPreviewSource,
+  parseStoredTrialInflight,
   pickCandidate,
   resolvePredecessor,
+  sameTrialInflightMark,
   selectCurrentDraft,
   STAGE_TRIAL_PREVIEW_TEXT_MAX,
   stageTrialPreviewVersionId,
+  trialInflightSha256Payload,
   validateReview,
 } from '../domain/continuation.js';
 import type {
@@ -57,6 +60,8 @@ import type {
   ReviewFinding,
   ReviewRecord,
   StageTrialPreviewSource,
+  StageTrialPreviewSourceIdentity,
+  TrialInflightMark,
   WorkRecord,
 } from '../domain/continuation.js';
 import {
@@ -94,6 +99,14 @@ import {
   stageTrialBindPath,
 } from '../domain/stage-trial-bind.js';
 import type { StageTrialBindRecord } from '../domain/stage-trial-bind.js';
+import {
+  parseStageTrialSceneSnapshotExpected,
+  sameStageTrialSceneSnapshot,
+  trialSceneActorMap,
+  trialSceneSnapshotBindingDigestPayload,
+  trialSceneSnapshotSpeechDigestPayload,
+} from './trial-scene-snapshot.js';
+import type { StageTrialSceneActorMaterial, StageTrialSceneSnapshot } from './trial-scene-snapshot.js';
 import { parseWorldSandbox } from '../domain/world-sandbox.js';
 import type { WorldSandbox } from '../domain/world-sandbox.js';
 import { findPlotlineParagraphs, normalizePlotlineTerms } from '../domain/plotlines.js';
@@ -397,6 +410,8 @@ export interface ReviewInput extends DraftInput {
   readonly verdict: 'pass' | 'blocked';
   readonly summary: string;
   readonly findings: readonly ReviewFinding[];
+  /** 仅 stage 试读：可选的一段唯一连续原文；普通/正式模式出现此键也明确拒绝。 */
+  readonly trialInflight?: string;
 }
 export interface PreviewInput extends DraftInput {
   /** 正式卡片采用：预览时冻结实际章名与故事记录变更。 */
@@ -834,6 +849,8 @@ interface PreparedStageTrialPreview {
   readonly projectTitle: string;
   readonly branchTitle: string;
   readonly predecessorTitle: string;
+  /** 选中审核上经校验的在途原文标注（quote 已规范为 LF）；旧审核/未标注省略。 */
+  readonly trialInflight?: TrialInflightMark;
 }
 
 interface StageTrialPreviewCandidate extends PreparedStageTrialPreview {
@@ -868,6 +885,8 @@ function sameStageTrialPresentation(
     && left.preview.reviewId === right.preview.reviewId
     && left.preview.sessionId === right.preview.sessionId
     && left.preview.deliveredAt === right.preview.deliveredAt
+    && sameTrialInflightMark(left.trialInflight, right.trialInflight)
+    && (left.preview.trialInflightSha256 ?? null) === (right.preview.trialInflightSha256 ?? null)
     && left.projectTitle === right.projectTitle
     && left.branchTitle === right.branchTitle
     && left.predecessorTitle === right.predecessorTitle;
@@ -2831,6 +2850,230 @@ export class WritingService {
     }
   }
 
+  /**
+   * 0.2.42 绑定试读首拍：一次读取绑定与来源 work，复核同一版后生成整场共用的逐人只读快照。
+   * 不按人重复读盘，不调用旧按人入口，不写文件、不改绑定格式。
+   */
+  async readStageTrialSceneSnapshot(
+    ctx: CallContext,
+    input: {
+      readonly projectDir?: string;
+      readonly trialTaskId: string;
+      readonly actors: readonly string[];
+    },
+  ): Promise<{ readonly ok: true; readonly snapshot: StageTrialSceneSnapshot } | Failure> {
+    const request = objectRecord(input);
+    if (request === undefined) {
+      return failure('stage_trial_bind_action_invalid', '绑定试读场景快照请求不合法；未读取来源、未交出材料');
+    }
+    if (Object.keys(request).some(key => key !== 'projectDir' && key !== 'trialTaskId' && key !== 'actors')) {
+      return failure('stage_trial_bind_action_invalid', '绑定试读场景快照只接受绑定任务号、人物名单与可选项目目录；不接受来源、版号、卡号、哈希或旧说听字段');
+    }
+    if (this.options.stageTrialOnly !== true) {
+      return failure('stage_trial_actor_speech_source_unavailable', '绑定试读场景快照只在 stage 试读内部可用；未交出人物材料');
+    }
+    return this.readTrialSceneSnapshot(ctx, {
+      projectDir: request.projectDir,
+      trialTaskId: request.trialTaskId,
+      actors: request.actors,
+    });
+  }
+
+  /**
+   * 0.2.42 绑定试读首拍复核：重新读取一份同路径批量快照，比较绑定、来源、选中卡、前章、稿审、
+   * 版号、哈希、说听摘要与逐人材料；仅增加无关版本或无关卡不视为变化。
+   */
+  async recheckStageTrialSceneSnapshot(
+    ctx: CallContext,
+    input: { readonly projectDir?: string; readonly expected: StageTrialSceneSnapshot },
+  ): Promise<{ readonly ok: true } | Failure> {
+    const request = objectRecord(input);
+    if (request === undefined) {
+      return failure('stage_trial_bind_action_invalid', '绑定试读快照复核请求不合法；未继续复核');
+    }
+    if (Object.keys(request).some(key => key !== 'projectDir' && key !== 'expected')) {
+      return failure('stage_trial_bind_action_invalid', '绑定试读快照复核只接受预期快照与可选项目目录；不接受来源、版号、卡号、哈希或旧说听字段');
+    }
+    if (this.options.stageTrialOnly !== true) {
+      return failure('stage_trial_actor_speech_source_unavailable', '绑定试读快照复核只在 stage 试读内部可用；未交出人物材料');
+    }
+    const inputProjectDir: unknown = request.projectDir;
+    if (inputProjectDir !== undefined && typeof inputProjectDir !== 'string') {
+      return failure('stage_trial_bind_action_invalid', '绑定试读项目目录必须是字符串；未继续复核');
+    }
+    const expected = parseStageTrialSceneSnapshotExpected(request.expected);
+    if (expected === undefined) {
+      return failure('stage_trial_bind_invalid', '绑定试读快照预期值无效；未继续复核，也未交出材料');
+    }
+    const expectedDir = this.normalizeProjectDir(expected.projectDir);
+    if (isFailure(expectedDir)) {
+      return failure('stage_trial_bind_invalid', '绑定试读快照预期值无效；未继续复核，也未交出材料');
+    }
+    if (typeof inputProjectDir === 'string') {
+      const inputDir = this.normalizeProjectDir(inputProjectDir);
+      if (isFailure(inputDir)) {
+        return failure('stage_trial_bind_action_invalid', '绑定试读项目目录不合法；未继续复核');
+      }
+      if (inputDir.dir !== expectedDir.dir) {
+        return failure('stage_trial_bind_stale', '绑定试读快照复核的项目目录与预期不一致；未继续');
+      }
+    }
+    const normalizedExpected: StageTrialSceneSnapshot = expectedDir.dir === expected.projectDir
+      ? expected
+      : { ...expected, projectDir: expectedDir.dir };
+    // 复核与首次读取走同一个公开入口，确保读取次数、错误投影和摘要口径完全一致。
+    const read = await this.readStageTrialSceneSnapshot(ctx, {
+      projectDir: expectedDir.dir,
+      trialTaskId: normalizedExpected.trialTaskId,
+      actors: Object.keys(normalizedExpected.actors),
+    });
+    if (read.ok !== true) return read;
+    if (!sameStageTrialSceneSnapshot(normalizedExpected, read.snapshot)) {
+      return failure('stage_trial_bind_stale', '复核时绑定试读的绑定、来源、选中卡、前章、稿审、版号、哈希或说听材料已变化；未继续，也不回退旧版或普通接缝');
+    }
+    return { ok: true };
+  }
+
+  /** 校验批量快照请求参数；actors 去重后保留首次出现顺序，不在这里读盘。 */
+  private async readTrialSceneSnapshot(
+    ctx: CallContext,
+    raw: { readonly projectDir?: unknown; readonly trialTaskId: unknown; readonly actors: unknown },
+  ): Promise<{ readonly ok: true; readonly snapshot: StageTrialSceneSnapshot } | Failure> {
+    const rawProjectDir: unknown = raw.projectDir;
+    const rawTrialTaskId: unknown = raw.trialTaskId;
+    const rawActors: unknown = raw.actors;
+    if (rawProjectDir !== undefined && typeof rawProjectDir !== 'string') {
+      return failure('stage_trial_bind_action_invalid', '绑定试读项目目录必须是字符串；未读取来源、未交出材料');
+    }
+    if (typeof rawTrialTaskId !== 'string') {
+      return failure('stage_trial_bind_invalid', '绑定试读任务号不合法；未交出材料');
+    }
+    if (!Array.isArray(rawActors) || rawActors.length === 0) {
+      return failure('stage_trial_bind_action_invalid', '绑定试读场景快照至少需要一位在场人物；未读取来源、未交出材料');
+    }
+    const actors: string[] = [];
+    const seenActors = new Set<string>();
+    for (const item of rawActors) {
+      if (typeof item !== 'string' || item.length === 0 || item.length > 80 || item.trim().length === 0) {
+        return failure('stage_trial_bind_action_invalid', '绑定试读场景快照的人物名不合法；未读取来源、未交出材料');
+      }
+      if (seenActors.has(item)) continue;
+      seenActors.add(item);
+      actors.push(item);
+    }
+    const projectDirResult = this.normalizeProjectDir(typeof rawProjectDir === 'string' ? rawProjectDir : undefined);
+    if (isFailure(projectDirResult)) {
+      return failure('stage_trial_bind_action_invalid', '绑定试读项目目录不合法；未读取来源、未交出材料');
+    }
+    return this.loadTrialSceneSnapshot(ctx, projectDirResult.dir, rawTrialTaskId, actors);
+  }
+
+  /**
+   * 批量快照的唯一读路径：一次绑定文件读取 + 一次源 work 读取（均由既有校验完成），
+   * 之后所有人物材料都从同一份已复核说听展开；复核复用同一路径保证可比。
+   */
+  private async loadTrialSceneSnapshot(
+    ctx: CallContext,
+    projectDir: string,
+    trialTaskId: string,
+    actors: readonly string[],
+  ): Promise<{ readonly ok: true; readonly snapshot: StageTrialSceneSnapshot } | Failure> {
+    try {
+      const loaded = await this.loadStageTrialBindRecord(ctx.workspace, projectDir, trialTaskId);
+      if (loaded.kind === 'missing') {
+        return stageTrialActorSpeechSourceFailure('stage_trial_bind_not_found');
+      }
+      if (loaded.kind === 'failure') {
+        return stageTrialActorSpeechSourceFailure(loaded.failure.code);
+      }
+      const checked = await this.checkStageTrialBindSource(ctx, projectDir, loaded.record);
+      if (isFailure(checked)) {
+        // 源 work 只因说听字段结构校验失败时，按“整版说听损坏”投影，不与来源失效混为一谈。
+        if (checked.code === 'stage_trial_bind_stale' && checked.cause === 'continuation_invalid'
+          && /stageSpeechPending|stageSpeech/u.test(checked.message)) {
+          return failure('stage_trial_speech_invalid', '绑定选中版的说听记录损坏或无法核验；本次不建场、不请求演员，也不把损坏当作没有旧话');
+        }
+        return stageTrialActorSpeechSourceFailure(checked.code);
+      }
+      // 绑定与来源都只读了这一次；以下全部基于同一份已复核的内存记录投影，不再按人读盘。
+      const speech = readStageTrialSpeechFromWork(checked.sourceWork.record, loaded.record.source.versionId);
+      if (speech.status === 'undecided') {
+        return failure('stage_trial_speech_undecided', '绑定选中版的说听仍有未定项；本次不建场、不请求演员，也不把未定当作没有旧话');
+      }
+      if (speech.status === 'missing') {
+        return speech.reason === 'not_recorded'
+          ? failure('stage_trial_speech_missing', '绑定选中版尚未记录说听；本次不建场、不请求演员，也不把缺失当作没有旧话')
+          : failure('stage_trial_speech_invalid', '绑定选中版的说听记录损坏或无法核验；本次不建场、不请求演员，也不把损坏当作没有旧话');
+      }
+      if (speech.status !== 'recorded' && speech.status !== 'cancelled') {
+        return failure('stage_trial_speech_invalid', '绑定选中版的说听记录损坏或无法核验；本次不建场、不请求演员，也不把损坏当作没有旧话');
+      }
+      const speechStatus: StageTrialSceneSnapshot['speechStatus'] = speech.status === 'recorded' ? 'recorded' : 'cancelled';
+      const binding = loaded.record;
+      const prepared = checked.prepared;
+      const source = prepared.source;
+      // 只取选中稿的同版审核；无关版本的审核、卡和稿不参与摘要，新增它们不触发复核失败。
+      const matchingReviews = checked.sourceWork.record.reviews.filter(item => {
+        const value = objectRecord(item);
+        return value !== undefined
+          && value.draftId === source.draftId
+          && value.draftTextSha256 === source.draftTextSha256;
+      });
+      const bindingDigest = await this.ports.hasher.sha256(trialSceneSnapshotBindingDigestPayload({
+        binding,
+        continuation: checked.sourceWork.record.continuation,
+        source,
+        preview: prepared.preview,
+        draft: prepared.draft,
+        review: prepared.review,
+        reviews: matchingReviews,
+        predecessor: checked.predecessor,
+        projectTitle: prepared.projectTitle,
+        branchTitle: prepared.branchTitle,
+        predecessorTitle: prepared.predecessorTitle,
+      }));
+      const speechDigest = await this.ports.hasher.sha256(trialSceneSnapshotSpeechDigestPayload(speech));
+      const materials: StageTrialSceneActorMaterial[] = actors.map(actor => {
+        const material = stageTrialActorSpeechMaterial(speech, actor);
+        return {
+          actor,
+          said: material.said,
+          heard: material.heard,
+          duplicateHolder: stageTrialActorSpeechHasDuplicateHolder(speech, actor),
+        };
+      });
+      const snapshot: StageTrialSceneSnapshot = {
+        trialTaskId: binding.trialTaskId,
+        projectDir: binding.project.projectDir,
+        projectId: binding.project.projectId,
+        branchId: binding.project.branchId,
+        predecessor: {
+          chapterId: binding.project.predecessor.chapterId,
+          revisionId: binding.project.predecessor.revisionId,
+          order: binding.project.predecessor.order,
+        },
+        sourceContinuationId: source.sourceContinuationId,
+        versionId: source.versionId,
+        previewId: source.previewId,
+        draftId: source.draftId,
+        reviewId: source.reviewId,
+        textSha256: binding.textSha256,
+        trialInflight: prepared.trialInflight === undefined
+          ? null
+          : { quote: prepared.trialInflight.quote, offset: prepared.trialInflight.offset },
+        trialInflightSha256: prepared.preview.trialInflightSha256 ?? null,
+        bindingDigest,
+        speechDigest,
+        speechStatus,
+        speechPartial: speech.partial,
+        actors: trialSceneActorMap(materials),
+      };
+      return { ok: true, snapshot };
+    } catch {
+      return failure('stage_trial_actor_speech_source_unavailable', '读取绑定试读场景快照失败；未交出人物材料');
+    }
+  }
+
   private async stageTrialBindFlightKey(
     ctx: CallContext,
     projectDir: string,
@@ -3154,6 +3397,82 @@ export class WritingService {
     return { ok: true, candidates };
   }
 
+  /**
+   * 校验选中审核上的在途原文标注：旧审核无字段按未标注；损坏、错位、额外字段都不当作旧版放过。
+   * 不读盘、不回显引文；校验值另由回执核对。
+   */
+  private validateReviewTrialInflight(
+    draftText: string,
+    review: ReviewRecord,
+  ): { readonly ok: true; readonly mark?: TrialInflightMark } | Failure {
+    const rawReview = objectRecord(review);
+    if (rawReview === undefined) {
+      return failure('trial_inflight_invalid', '试读审核记录结构无效；未把它当作旧版放过，未显示内容（未改接）。');
+    }
+    if (Object.hasOwn(rawReview, 'trialInflightSha256')) {
+      return failure('trial_inflight_invalid', '审核上出现了试读卡校验值字段；校验值只认试读回执，未把它当作旧版放过（未改接）。');
+    }
+    const parsed = parseStoredTrialInflight(draftText, rawReview.trialInflight);
+    if (parsed.kind === 'invalid') return failure(parsed.code, parsed.message);
+    return parsed.kind === 'marked' ? { ok: true, mark: parsed.mark } : { ok: true };
+  }
+
+  /**
+   * 核对选中试读回执上的在途原文校验值：仅旧卡无字段且审核也未标注可按未知有效；
+   * 有标注无校验、原标注丢失、错校验、错类型、错位字段都不当作旧版放过。
+   */
+  private async verifyPreviewTrialInflight(
+    preview: PreviewRecord,
+    versionId: string,
+    mark: TrialInflightMark | undefined,
+  ): Promise<Failure | null> {
+    const rawPreview = objectRecord(preview);
+    if (rawPreview === undefined) {
+      return failure('trial_inflight_invalid', '试读回执结构无效；未把它当作旧版放过，未显示内容（未改接）。');
+    }
+    if (Object.hasOwn(rawPreview, 'trialInflight')) {
+      return failure('trial_inflight_invalid', '试读卡上出现了在途原文标注字段；标注只认审核记录，未把它当作旧版放过（未改接）。');
+    }
+    if (!Object.hasOwn(rawPreview, 'trialInflightSha256')) {
+      if (mark === undefined) return null;
+      return failure('trial_inflight_checksum_missing', '选中审核有在途原文标注，但试读卡没有有效校验值；未把它当作旧版放过，未显示内容（未改接）。');
+    }
+    const rawChecksum = rawPreview.trialInflightSha256;
+    if (typeof rawChecksum !== 'string' || !/^sha256:[0-9a-f]{64}$/u.test(rawChecksum)) {
+      return failure('trial_inflight_invalid', '试读卡的 trialInflightSha256 不是合法的 sha256 校验值；未把它当作旧版放过，未显示内容（未改接）。');
+    }
+    const expected = await this.ports.hasher.sha256(trialInflightSha256Payload(versionId, mark));
+    if (rawChecksum !== expected) {
+      return failure('trial_inflight_checksum_mismatch', '试读卡的 trialInflightSha256 与选中审核的在途原文标注不一致；未把它当作旧版放过，未显示内容（未改接）。');
+    }
+    return null;
+  }
+
+  /**
+   * 重新出同版卡前的冲突检查：同 versionId 的既有卡只有在新校验值完全一致时才共享；
+   * 错校验、错类型、错位字段、旧卡无校验而当前审核已有标注都视为已知冲突，不能洗成有效。
+   */
+  private trialInflightCardConflict(
+    previews: readonly PreviewRecord[],
+    versionId: string,
+    expectedSha256: string,
+    mark: TrialInflightMark | undefined,
+  ): boolean {
+    for (const preview of previews) {
+      const raw = objectRecord(preview);
+      if (raw === undefined || raw.trialSource === undefined) continue;
+      const source = objectRecord(raw.trialSource);
+      if (source?.versionId !== versionId) continue;
+      if (Object.hasOwn(raw, 'trialInflight')) return true;
+      if (Object.hasOwn(raw, 'trialInflightSha256')) {
+        if (raw.trialInflightSha256 !== expectedSha256) return true;
+      } else if (mark !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async validateStageTrialPreview(
     ctx: CallContext,
     projectDir: string,
@@ -3246,6 +3565,11 @@ export class WritingService {
     if (!reviewRecordShape(latest) || latest.verdict !== 'pass' || hasBlockingFinding(latest.findings)) {
       return failure('stage_trial_source_stale', '该稿之后的复核不再是通过状态');
     }
+    // 选中审核的标注与选中回执的校验值必须成对有效；旧审核+旧卡均无新字段仍按未知有效。
+    const markCheck = this.validateReviewTrialInflight(draft.text, review);
+    if (isFailure(markCheck)) return markCheck;
+    const inflightFailure = await this.verifyPreviewTrialInflight(preview, source.versionId, markCheck.mark);
+    if (inflightFailure !== null) return inflightFailure;
     return {
       source,
       preview,
@@ -3254,6 +3578,7 @@ export class WritingService {
       projectTitle: current.title,
       branchTitle: branch.title,
       predecessorTitle: record.predecessor.title,
+      ...(markCheck.mark === undefined ? {} : { trialInflight: markCheck.mark }),
     };
   }
 
@@ -5753,6 +6078,9 @@ export class WritingService {
 
   /** 提交同一版本的审核；引用必须原样出现在该版正文里。 */
   async reviewDraft(ctx: CallContext, input: ReviewInput): Promise<ReviewResult> {
+    if (this.options.stageTrialOnly !== true && Object.hasOwn(input, 'trialInflight')) {
+      return failure('trial_inflight_not_allowed', '普通/正式模式不接受 trialInflight；试读在途原文只在 stage 试读审核可用，未写审核。');
+    }
     const projectDirResult = this.normalizeProjectDir(input.projectDir);
     if (isFailure(projectDirResult)) return projectDirResult;
     const projectDir = projectDirResult.dir;
@@ -5782,11 +6110,15 @@ export class WritingService {
         return failure('segments_not_current', '片段工作稿有变化；先复核接缝，再组稿并审核实际新版');
       const selected = selectCurrentDraft(drafts, input.draftId);
       if (!selected.ok) return failure(selected.code, selected.message);
+      const trialInflightInput: unknown = this.options.stageTrialOnly === true && Object.hasOwn(input, 'trialInflight')
+        ? input.trialInflight
+        : undefined;
       const validation = validateReview(selected.draft, {
         draftId: input.draftId,
         verdict: input.verdict,
         summary: input.summary,
         findings: input.findings,
+        ...(trialInflightInput === undefined ? {} : { trialInflight: trialInflightInput as string }),
       });
       if (!validation.ok) return failure(validation.code, validation.message);
       const review: ReviewRecord = {
@@ -5797,6 +6129,7 @@ export class WritingService {
         summary: validation.summary,
         findings: validation.findings,
         reviewedAt: this.ports.clock.nowIso(),
+        ...(validation.trialInflight === undefined ? {} : { trialInflight: validation.trialInflight }),
       };
       const updated: WorkRecord = { ...work.record, reviews: [...work.record.reviews, review] };
       const saved = await this.saveWork(ctx.workspace, projectDir, updated, work.version);
@@ -6183,28 +6516,11 @@ export class WritingService {
           `这张草稿超过 stage 只读试读通道可完整展示的 ${String(STAGE_TRIAL_PREVIEW_TEXT_MAX)} 个 JS 字符上限；未生成试读卡，草稿和审核保留`,
         );
       }
-      const previewId = this.ports.ids.next('preview');
       const record = work.record.continuation;
-      const trialSource: PreviewRecord['trialSource'] | undefined = this.options.stageTrialOnly === true
+      const trialIdentity: StageTrialPreviewSourceIdentity | undefined = this.options.stageTrialOnly === true
         && plan === undefined && ready.review.verdict === 'pass'
         && !ready.review.findings.some(finding => finding.severity === 'blocking')
         ? {
-          kind: 'stage-trial-preview',
-          version: 1,
-          versionId: stageTrialPreviewVersionId({
-            projectId: record.projectId,
-            projectDir: record.projectDir,
-            branchId: record.branchId,
-            predecessor: {
-              chapterId: record.predecessor.chapterId,
-              revisionId: record.predecessor.revisionId,
-              order: record.predecessor.order,
-            },
-            sourceContinuationId: record.continuationId,
-            draftId: ready.draft.draftId,
-            draftTextSha256: ready.draft.textSha256,
-            reviewId: ready.review.reviewId,
-          }),
           projectId: record.projectId,
           projectDir: record.projectDir,
           branchId: record.branchId,
@@ -6214,12 +6530,42 @@ export class WritingService {
             order: record.predecessor.order,
           },
           sourceContinuationId: record.continuationId,
-          previewId,
           draftId: ready.draft.draftId,
           draftTextSha256: ready.draft.textSha256,
           reviewId: ready.review.reviewId,
         }
         : undefined;
+      let trialVersionId: string | undefined;
+      let trialInflightSha256: string | undefined;
+      if (trialIdentity !== undefined) {
+        const markCheck = this.validateReviewTrialInflight(ready.draft.text, ready.review);
+        if (isFailure(markCheck)) return markCheck;
+        trialVersionId = stageTrialPreviewVersionId(trialIdentity);
+        trialInflightSha256 = await this.ports.hasher.sha256(trialInflightSha256Payload(trialVersionId, markCheck.mark));
+        if (this.trialInflightCardConflict(work.record.previews, trialVersionId, trialInflightSha256, markCheck.mark)) {
+          return failure(
+            'trial_inflight_card_conflict',
+            '同版已有试读卡与当前审核的在途原文标注校验不一致；不能借重新出同版卡把已知冲突洗成有效；本次未生成新卡，请先处理冲突或重新审核。',
+          );
+        }
+      }
+      const previewId = this.ports.ids.next('preview');
+      const trialSource: PreviewRecord['trialSource'] | undefined = trialIdentity === undefined || trialVersionId === undefined
+        ? undefined
+        : {
+          kind: 'stage-trial-preview',
+          version: 1,
+          versionId: trialVersionId,
+          projectId: trialIdentity.projectId,
+          projectDir: trialIdentity.projectDir,
+          branchId: trialIdentity.branchId,
+          predecessor: trialIdentity.predecessor,
+          sourceContinuationId: trialIdentity.sourceContinuationId,
+          previewId,
+          draftId: trialIdentity.draftId,
+          draftTextSha256: trialIdentity.draftTextSha256,
+          reviewId: trialIdentity.reviewId,
+        };
       const hasStageSpeech = trialSource !== undefined
         && work.record.previews.some(existing => existing.trialSource?.versionId === trialSource.versionId
           && existing.stageSpeech !== undefined);
@@ -6236,6 +6582,7 @@ export class WritingService {
         sessionId: ctx.sessionId,
         ...(plan === undefined ? {} : { plan }),
         ...(trialSource === undefined ? {} : { trialSource }),
+        ...(trialInflightSha256 === undefined ? {} : { trialInflightSha256 }),
         ...(stageSpeech === undefined ? {} : { stageSpeech }),
       };
       const updated: WorkRecord = { ...work.record, previews: [...work.record.previews, preview] };

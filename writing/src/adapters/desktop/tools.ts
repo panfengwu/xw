@@ -59,7 +59,12 @@ import type { CallContext } from '../../application/ports.js';
 import { openingScope } from '../../application/opening-trial.js';
 import { dialogueOrderNote } from './dialogue-order.js';
 import type { OpeningTrials } from '../../application/opening-trial.js';
-import { createCardActionAuthorization, normalizeDraftText } from '../../domain/continuation.js';
+import {
+  createCardActionAuthorization,
+  normalizeDraftText,
+  normalizeTrialInflightText,
+  TRIAL_INFLIGHT_MAX_LENGTH,
+} from '../../domain/continuation.js';
 import { createFormalAdoptKind, FORMAL_ACTION } from './formal-card.js';
 import type { ReviewFinding } from '../../domain/continuation.js';
 import type { StateChangeProposal } from '../../domain/story-records.js';
@@ -484,6 +489,28 @@ export function requiredString(args: Record<string, unknown>, key: string): stri
   const value = optionalString(args, key);
   if (value === undefined || value.length === 0) throw new ToolArgsError(`参数 ${key} 必须是非空字符串`);
   return value;
+}
+
+/**
+ * 解析 stage 试读审核的 trialInflight：缺省、undefined、精确空串按未标注；
+ * 非字符串/null、规范化后空白或超长都在工具层直接拒绝（不能复用 optionalString 的折叠语义）。
+ * 只判断工具层能判断的形状与长度；是否原句、是否唯一由服务层核对并原样返回失败。
+ */
+function trialInflightArg(args: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(args, 'trialInflight')) return undefined;
+  const value = args.trialInflight;
+  if (value === undefined || value === '') return undefined;
+  if (typeof value !== 'string') {
+    throw new ToolArgsError('trialInflight 只能是一段连续原文的非空白字符串；不接受数组、对象、偏移、备注、哈希或确认字段，可省略（本次未写审核）。');
+  }
+  const normalized = normalizeTrialInflightText(value);
+  if (normalized.trim().length === 0) {
+    throw new ToolArgsError('trialInflight 不能是空白字符串；请给出一段非空连续原文，或省略不标注（本次未写审核）。');
+  }
+  if (normalized.length > TRIAL_INFLIGHT_MAX_LENGTH) {
+    throw new ToolArgsError('trialInflight 引文最长 160 个 JS UTF-16 单元；请缩短为唯一的一段连续原文，或省略不标注（本次未写审核）。');
+  }
+  return normalized;
 }
 
 export function requiredInteger(args: Record<string, unknown>, key: string): number {
@@ -2490,7 +2517,10 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
 
   const reviewDraft: DshToolDefinition = {
     name: 'writing_review',
-    description: '对指定当前版本做同版审核。先把原稿当小说通读，再按作者习性复核。每条问题必须引用该版正文里的原句，程序会核对版本和引用是否原样存在；通过只代表无阻断，不代表故事已经写好或作者已采用。',
+    description: '对指定当前版本做同版审核。先把原稿当小说通读，再按作者习性复核。每条问题必须引用该版正文里的原句，程序会核对版本和引用是否原样存在；通过只代表无阻断，不代表故事已经写好或作者已采用。'
+      + (stageTrialOnly
+        ? ' 仅 stage 试读：还可带可选字符串 trialInflight，摘一处本版收尾仍在发生、下一场可能略过的唯一连续原文；不是普通悬念、批注或结论，可省略；只在绑定开场提示主笔，不投演员。'
+        : ''),
     parameters: {
       type: 'object',
       properties: {
@@ -2513,6 +2543,12 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
             required: ['severity', 'quote', 'note'],
           },
         },
+        ...(stageTrialOnly ? {
+          trialInflight: {
+            type: 'string',
+            description: '仅 stage 试读审核可选：若本版收尾有仍在发生、下一场可能略过的事，可摘一处唯一连续原文；不是普通悬念、批注或结论；可省略。程序核对原句与唯一位置，不判真假、时序、因果或结果；只在绑定开场提示主笔、不投演员。',
+          },
+        } : {}),
       },
       required: ['continuationId', 'draftId', 'verdict', 'summary', 'findings'],
       additionalProperties: false,
@@ -2523,6 +2559,11 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
     },
     async execute(args, exec) {
       const parsed = argsRecord(args);
+      // trialInflight 只在 stage 试读审核可用；普通/正式模式连空串、undefined、null 或对象也不吞，先于构建输入拒绝。
+      if (!stageTrialOnly && Object.hasOwn(parsed, 'trialInflight')) {
+        throw new ToolArgsError('普通/正式模式不接受 trialInflight；试读在途原文只在 stage 试读审核可用，未写审核。');
+      }
+      const trialInflight = stageTrialOnly ? trialInflightArg(parsed) : undefined;
       const runtime = requireRuntime(ctx, exec);
       const service = createService(runtime, stageTrialOnly);
       const callCtx = await callContext(runtime);
@@ -2545,6 +2586,7 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
         verdict,
         summary: requiredString(parsed, 'summary'),
         findings,
+        ...(trialInflight === undefined ? {} : { trialInflight }),
         ...optionalString(parsed, 'projectDir') === undefined ? {} : { projectDir: optionalString(parsed, 'projectDir') as string },
       };
       const result: ReviewResult = await service.reviewDraft(callCtx, input);
@@ -2553,7 +2595,15 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
       }
       return toJson(result);
     },
-    presentCall: args => genericCard('同版审核草稿', args),
+    presentCall: args => {
+      // 调用卡不外带在途原文或引文：浅拷贝后删键，不改动宿主传入的 args（可能是冻结对象）；成功失败同处理。
+      if (typeof args === 'object' && args !== null && Object.hasOwn(args, 'trialInflight')) {
+        const projection: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+        delete projection.trialInflight;
+        return genericCard('同版审核草稿', projection);
+      }
+      return genericCard('同版审核草稿', args);
+    },
   };
 
   const previewPlanProperties = stageTrialOnly ? {} : {

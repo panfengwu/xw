@@ -11,6 +11,7 @@
  */
 
 import type { ActorOwnOutward, ActorPerception } from './actor-context.js';
+import { STAGE_TRIAL_BIND_ID_PATTERN } from './stage-trial-bind.js';
 
 /** 这一拍是否要唤醒此人。 */
 export type ActorFeedback = 'now' | 'later' | 'none';
@@ -18,8 +19,8 @@ export type ActorFeedback = 'now' | 'later' | 'none';
 /** 一个人物能交回的候选种类。 */
 export type ActorOutcome = 'speak' | 'act' | 'propose' | 'silent';
 
-/** 一拍里每位人物的处理状态；失败与沉默严格分开。 */
-export type ActorDispatchStatus = 'candidate' | 'silent' | 'timeout' | 'cancelled' | 'failed' | 'unavailable' | 'missing_material';
+/** 一拍里每位人物的处理状态；失败与沉默严格分开；未核回包单独成行。 */
+export type ActorDispatchStatus = 'candidate' | 'silent' | 'timeout' | 'cancelled' | 'failed' | 'unavailable' | 'missing_material' | 'unverified';
 
 /** 现场一位人物。 */
 export interface StageParticipant {
@@ -57,6 +58,24 @@ export interface StageSceneInput {
   readonly unresolved?: readonly string[];
 }
 
+/** 场景身份的三种来源：普通续写、未登记首章、经过服务核验的试读绑定首拍。 */
+export type StageSceneKind = 'continuation' | 'opening' | 'stage-trial-bind';
+
+/**
+ * 试读绑定首拍的身份材料：由应用层从已核验的绑定文件、来源与选卡给出，写手不能自填。
+ * 只用于在缓存键、场景视图与复核中区分「绑定试读」与正式续写/首章。
+ */
+export interface StageTrialBindingIdentity {
+  readonly trialTaskId: string;
+  readonly projectDir: string;
+  readonly sourceContinuationId: string;
+  readonly versionId: string;
+  readonly previewId: string;
+  readonly draftId: string;
+  readonly reviewId: string;
+  readonly textSha256: string;
+}
+
 /** 程序里的场景身份；由应用层在核验 continuation 后绑定。 */
 export interface StageSceneIdentity {
   readonly sceneId: string;
@@ -64,6 +83,10 @@ export interface StageSceneIdentity {
   readonly workspaceKey: string;
   readonly registered: boolean;
   readonly opening: boolean;
+  /** 可选：缺省等同旧身份；绑定试读必须是 'stage-trial-bind'。 */
+  readonly kind?: StageSceneKind;
+  /** 仅第三种身份：试读绑定与版本材料；普通/首章不得夹带。 */
+  readonly trialBinding?: StageTrialBindingIdentity;
   readonly projectId?: string;
   readonly branchId?: string;
   readonly continuationId?: string;
@@ -110,9 +133,11 @@ export interface ActorDispatchRow {
   readonly actor: string;
   readonly status: ActorDispatchStatus;
   readonly candidate?: ActorCandidate;
-  /** 失败、超时、取消的原因；不当作沉默。 */
+  /** 失败、超时、取消、未核或缺料的原因；不当作沉默。 */
   readonly code?: string;
   readonly message?: string;
+  /** 仅缺料行：材料端口给出的具体原因码（如绑定场说听冲突）；只作安全摘要保留。 */
+  readonly materialCode?: string;
 }
 
 /** 一拍的记录。 */
@@ -263,6 +288,27 @@ function validateRecognizedFrom(
 }
 
 /**
+ * 绑定场开场认源的物理上限：按 recognizedFrom → holder 的有向 reach 校验。
+ * heard 必须该向行存在且 hearing='clear'；saw 必须该向行存在且 sight=true（visibleTo 仍由 validateRecognizedFrom 把关）。
+ * 仅在绑定身份且 reach 非空时调用；缺省/空 reach、匿名/无来源重听与非绑定身份保持旧行为。
+ */
+function validateBoundOpeningReach(
+  reach: readonly StageReach[],
+  recipient: string,
+  channel: 'heard' | 'saw',
+  source: string,
+): { readonly ok: true } | { readonly ok: false; readonly message: string } {
+  const row = reach.find(item => item.from === source && item.to === recipient);
+  if (channel === 'heard' && row?.hearing !== 'clear') {
+    return { ok: false, message: '本场 reach 下，该来源到接收者的方向不能完整听见，不能按 heard 填写 recognizedFrom' };
+  }
+  if (channel === 'saw' && row?.sight !== true) {
+    return { ok: false, message: '本场 reach 下，该来源到接收者的方向不能直接看见，不能按 saw 填写 recognizedFrom' };
+  }
+  return { ok: true };
+}
+
+/**
  * 某人是否能看见另一人：原 visibleTo 仍限制姓名，再用本场 reach 的 sight 方向裁剪。
  * 无 reach 表时保持旧 present 语义（只看 visibleTo）。
  */
@@ -273,7 +319,75 @@ export function stageSceneSight(scene: StageScene, from: string, to: string): bo
   if (scene.reach === undefined || scene.reach.length === 0) return true;
   return scene.reach.some(row => row.from === from && row.to === to && row.sight);
 }
+const STAGE_TRIAL_BINDING_KEYS = [
+  'trialTaskId', 'projectDir', 'sourceContinuationId', 'versionId', 'previewId', 'draftId', 'reviewId', 'textSha256',
+] as const;
+const STAGE_TRIAL_BIND_TEXT_SHA256 = /^sha256:[0-9a-f]{64}$/u;
+const STAGE_TRIAL_BIND_KIND = 'stage-trial-bind';
+
+/** 试读绑定材料必须八项齐全、无多余字段；绑定号/哈希按既有格式，版本号可长但不得含控制字符。 */
+function stageTrialBindingValid(value: unknown): value is StageTrialBindingIdentity {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).length !== STAGE_TRIAL_BINDING_KEYS.length
+    || !STAGE_TRIAL_BINDING_KEYS.every(key => Object.hasOwn(record, key))) return false;
+  return typeof record.trialTaskId === 'string' && STAGE_TRIAL_BIND_ID_PATTERN.test(record.trialTaskId)
+    && label(record.projectDir, 2048)
+    && label(record.sourceContinuationId, 120)
+    && label(record.versionId, 8192)
+    && label(record.previewId, 200)
+    && label(record.draftId, 200)
+    && label(record.reviewId, 200)
+    && typeof record.textSha256 === 'string' && STAGE_TRIAL_BIND_TEXT_SHA256.test(record.textSha256);
+}
+
+/** 是否试读绑定首拍的第三种身份；普通续写、未登记首章与旧身份（无 kind）都返回 false。 */
+export function isStageTrialBindScene(identity: Pick<StageSceneIdentity, 'kind'>): boolean {
+  return identity.kind === STAGE_TRIAL_BIND_KIND;
+}
+
 export function validateSceneIdentity(identity: StageSceneIdentity): StageFailure | { readonly ok: true } {
+  const kind = identity.kind;
+  if (kind !== undefined && kind !== 'continuation' && kind !== 'opening' && kind !== STAGE_TRIAL_BIND_KIND) {
+    return { ok: false, code: 'stage_identity_invalid', message: '场景身份种类只能是 continuation/opening/stage-trial-bind' };
+  }
+  const binding = identity.trialBinding;
+  if (kind === STAGE_TRIAL_BIND_KIND) {
+    // 第三种身份：既不是正式续写，也不是未登记首章；不能借用自己的或源续写任务号。
+    if (identity.registered !== false || identity.opening !== false) {
+      return { ok: false, code: 'stage_identity_conflict', message: '试读绑定首拍既不是已登记作品，也不是首章临时身份；不能混标' };
+    }
+    if (identity.continuationId !== undefined) {
+      return { ok: false, code: 'stage_identity_conflict', message: '试读绑定身份不能自带或借用任务号；源任务号只能放在 trialBinding 里' };
+    }
+    if (!stageTrialBindingValid(binding)) {
+      return { ok: false, code: 'stage_identity_invalid', message: '试读绑定身份缺少完整合法的绑定、版本与选卡材料' };
+    }
+    const predecessor: unknown = identity.predecessor;
+    if (identity.projectId === undefined || identity.branchId === undefined || predecessor === undefined) {
+      return { ok: false, code: 'stage_identity_invalid', message: '试读绑定身份必须有真实作品、支线和已核前章；不能只报一个绑定号' };
+    }
+    if (typeof predecessor !== 'object' || predecessor === null) {
+      return { ok: false, code: 'stage_identity_invalid', message: '试读绑定身份的前章不完整' };
+    }
+    const pred = predecessor as { readonly chapterId?: unknown; readonly revisionId?: unknown; readonly order?: unknown };
+    const order = pred.order;
+    if (!label(identity.projectId, 120) || !label(identity.branchId, 80)
+      || !label(pred.chapterId, 120) || !label(pred.revisionId, 120)
+      || typeof order !== 'number' || !Number.isSafeInteger(order) || order < 1) {
+      return { ok: false, code: 'stage_identity_invalid', message: '试读绑定身份的作品、支线或前章不完整' };
+    }
+    return { ok: true };
+  }
+  if (binding !== undefined) {
+    return { ok: false, code: 'stage_identity_conflict', message: '普通身份或首章身份不能夹带试读绑定材料；试读绑定必须明确标为 stage-trial-bind' };
+  }
+  if (kind === 'continuation' && (!identity.registered || identity.opening)) {
+    return { ok: false, code: 'stage_identity_conflict', message: 'continuation 身份必须是已登记续写，不能标成未登记或首章' };
+  }
+  if (kind === 'opening' && (identity.registered || !identity.opening)) {
+    return { ok: false, code: 'stage_identity_conflict', message: 'opening 身份必须是未登记首章，不能标成已登记续写' };
+  }
   if (identity.registered) {
     if (identity.opening) return { ok: false, code: 'stage_identity_conflict', message: '已登记作品不能同时标成未登记首章' };
     if (identity.projectId === undefined || identity.branchId === undefined || identity.continuationId === undefined
@@ -294,8 +408,34 @@ export function validateSceneIdentity(identity: StageSceneIdentity): StageFailur
   return { ok: true };
 }
 
-/** 场景绑定键：作品/支线/会话/接点/场次共同限定，不能跨接点复用。 */
+/**
+ * 场景绑定键：作品/支线/会话/接点/场次共同限定，不能跨接点复用。
+ * 旧身份（无 kind、无 trialBinding）返回原键；试读绑定身份另按完整绑定/版本材料隔离，
+ * 不与普通续写、未登记首章或别的绑定/版本/选卡/场次串用。
+ */
 export function sceneBindingKey(identity: StageSceneIdentity): string {
+  if (identity.kind === STAGE_TRIAL_BIND_KIND || identity.trialBinding !== undefined) {
+    const binding: Partial<StageTrialBindingIdentity> = identity.trialBinding ?? {};
+    return JSON.stringify([
+      STAGE_TRIAL_BIND_KIND,
+      identity.workspaceKey,
+      identity.sessionId,
+      identity.projectId ?? '',
+      identity.branchId ?? '',
+      identity.predecessor?.chapterId ?? '',
+      identity.predecessor?.revisionId ?? '',
+      identity.predecessor?.order ?? null,
+      binding.trialTaskId ?? '',
+      binding.projectDir ?? '',
+      binding.sourceContinuationId ?? '',
+      binding.versionId ?? '',
+      binding.previewId ?? '',
+      binding.draftId ?? '',
+      binding.reviewId ?? '',
+      binding.textSha256 ?? '',
+      identity.sceneId,
+    ]);
+  }
   return JSON.stringify([
     identity.workspaceKey, identity.sessionId, identity.projectId ?? '', identity.branchId ?? '',
     identity.continuationId ?? '', identity.predecessor?.chapterId ?? '', identity.predecessor?.revisionId ?? '',
@@ -397,6 +537,8 @@ export function openStageScene(
       reach.push({ from: row.from, to: row.to, sight: row.sight, hearing: row.hearing });
     }
   }
+  // 只有绑定身份且 reach 非空才按开场当前 perception 的认源方向查表；普通场/旧 stage opening 不按眼下 reach 倒推前情。
+  const boundOpeningReachEnabled = isStageTrialBindScene(identity) && reach.length > 0;
   const perceptions: ActorPerception[] = [];
   for (const perception of input.perceptions ?? []) {
     if (!seen.has(perception.holder)) {
@@ -420,6 +562,12 @@ export function openStageScene(
       (perception as { readonly recognizedFrom?: unknown }).recognizedFrom,
     );
     if (!recognized.ok) return { ok: false, code: 'stage_perception_invalid', message: recognized.message };
+    if (recognized.value !== undefined && boundOpeningReachEnabled
+      && (perception.channel === 'heard' || perception.channel === 'saw')) {
+      // 有明确来源的当前感知（含 reheard=true）都受有向 reach 约束；匿名/无来源不补名、不猜来源，保持旧路径。
+      const reachCheck = validateBoundOpeningReach(reach, perception.holder, perception.channel, recognized.value);
+      if (!reachCheck.ok) return { ok: false, code: 'stage_perception_invalid', message: reachCheck.message };
+    }
     const { recognizedFrom: _recognizedFrom, reheard: _reheard, ...withoutRecognizedFrom } = perception;
     perceptions.push({
       ...withoutRecognizedFrom,
@@ -434,6 +582,8 @@ export function openStageScene(
     ok: true,
     scene: {
       ...identity,
+      // 绑定身份随场景保留（含 kind/trialBinding）；复制一份，避免调用方事后改动。
+      ...(identity.trialBinding === undefined ? {} : { trialBinding: { ...identity.trialBinding } }),
       location: input.location,
       ...(input.viewpoint === undefined ? {} : { viewpoint: input.viewpoint }),
       participants: normalizedParticipants,
@@ -474,6 +624,8 @@ export function recordStageBeat(
     if (row.status === 'candidate' && row.candidate === undefined) {
       return { ok: false, code: 'stage_result_invalid', message: '有候选状态却没有候选内容' };
     }
+    const rawMaterialCode = row.materialCode;
+    const materialCode = typeof rawMaterialCode === 'string' && label(rawMaterialCode, 120) ? rawMaterialCode : undefined;
     normalized.push({
       actor: row.actor,
       status: row.status,
@@ -482,6 +634,7 @@ export function recordStageBeat(
         actor: row.actor } }),
       ...(row.code === undefined ? {} : { code: row.code }),
       ...(row.message === undefined ? {} : { message: row.message }),
+      ...(materialCode === undefined ? {} : { materialCode }),
     });
   }
   return {
