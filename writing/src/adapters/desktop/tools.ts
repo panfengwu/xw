@@ -66,6 +66,8 @@ import {
   TRIAL_INFLIGHT_MAX_LENGTH,
 } from '../../domain/continuation.js';
 import { createFormalAdoptKind, FORMAL_ACTION } from './formal-card.js';
+import { buildPreviewBasisCheck, renderPreviewBasisHint } from './preview-basis.js';
+import type { PreviewBasisCheck } from './preview-basis.js';
 import type { ReviewFinding } from '../../domain/continuation.js';
 import type { StateChangeProposal } from '../../domain/story-records.js';
 import type {
@@ -1678,7 +1680,9 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
   openingTrials?: OpeningTrials, hasOpeningPanel = false,
   readOnly?: { readonly characterProfiles?: boolean; readonly plotlineLedger?: boolean },
   stageTrialOnly = false, stageTrialRuntime?: StageTrialRuntime, hasStageTrialPanel = false,
-  stageSpeechEvidence?: StageSpeechEvidence): DshToolDefinition[] {
+  stageSpeechEvidence?: StageSpeechEvidence, previewBasis = false): DshToolDefinition[] {
+  // 只在插件入口显式传入 formalCard 且非探针/非 stage 时开启；旧调用与其他模式默认关。
+  const basisHintEnabled = previewBasis && probeRuntime?.enabled === true;
   const segmentReads = new SegmentReadGrants(randomUUID);
   const backfillPlans = new Map<string, { readonly sessionId: string; readonly plan: BackfillPlan }>();
   const tools: DshToolsRegistry = ctx.tools;
@@ -2647,7 +2651,12 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
         presentationMeta: (_args: unknown, value: DshJsonValue) => stageTrialRuntime === undefined ? null : stageTrialMeta(value, stageTrialRuntime),
         render: (_args: unknown, value: DshJsonValue) => renderStagePreview(value),
       } : {
-        render: (_args: unknown, value: DshJsonValue) => probeRuntime?.enabled === true ? renderProbePreview(value) : renderPreview(value),
+        render: (_args: unknown, value: DshJsonValue) => {
+          const blocks = probeRuntime?.enabled === true ? renderProbePreview(value) : renderPreview(value);
+          if (!basisHintEnabled) return blocks;
+          const hint = renderPreviewBasisHint(value, 'receipt');
+          return hint === undefined ? blocks : [...blocks, textBlock(hint)];
+        },
       }),
     },
     async execute(args, exec) {
@@ -2706,7 +2715,16 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
         });
         // 探针模式：正文只留在 Host 登记与 slot，工具原始返回值只带版本引用。
         const { text: _hiddenFromModel, ...reference } = result;
-        return toJson(reference);
+        // 依据回指只用本次成功返回的正文与计划；辅助异常或缺字段只省略提示，不让预览失败。
+        let basisCheck: PreviewBasisCheck | undefined;
+        if (basisHintEnabled && result.plan !== undefined) {
+          try {
+            basisCheck = buildPreviewBasisCheck(result.text, result.plan);
+          } catch {
+            basisCheck = undefined;
+          }
+        }
+        return toJson(basisCheck === undefined ? reference : { ...reference, basisCheck });
       }
       return toJson(result);
     },

@@ -107,6 +107,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   // stageTrialOnly 是独立只试读模式：即使外部误配 formalCard/probeChain，也不得创建正式卡或探针。
   const formalCard = !stageTrialOnly && config.formalCard === true;
   const probeChain = !stageTrialOnly && config.probeChain === true;
+  // 依据回指只在正式卡普通预览启用；纯探针、双开探针、stage 试读与旧调用保持原样。
+  const previewBasis = formalCard && !probeChain && !stageTrialOnly;
   const probeEnabled = probeChain || formalCard;
   const probeRuntime = createProbeChainRuntime(probeEnabled);
   const worldSandbox = stageTrialOnly || config.worldSandbox === true;
@@ -135,7 +137,7 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
     : undefined;
   const readOnly = { characterProfiles, plotlineLedger };
   const definitions = createWritingToolDefinitions(
-    ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence,
+    ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence, previewBasis,
   );
   // F1：世界沙盘是显式选择的能力；默认关闭时不注册工具、不写任何沙盘文件。
   if (worldSandbox) definitions.push(createWorldToolDefinition(ctx));
