@@ -16,6 +16,7 @@ import type { StageTrialSceneSnapshot } from '../../application/trial-scene-snap
 import type { CallContext } from '../../application/ports.js';
 import type { RelationshipQueryResult, ActorKnowledgeQueryResult, KnowledgeQueryResult, StatusResult, WritingService } from '../../application/writing-service.js';
 import { checkContinuation } from './continuation-check.js';
+import { renderActionReceipt } from './action-receipt-hint.js';
 import { createNativeActorRuntime, STAGE_ACTOR_OUTPUT_SCHEMA } from './actor-runtime.js';
 import { mapSelectedActorKnowledge, selectActorKnowledge } from './actor-knowledge-selection.js';
 import type { DshContentBlock, DshHostContext, DshJsonValue, DshToolDefinition, DshToolRunContext } from './dsh-types.js';
@@ -131,7 +132,7 @@ function trialInflightMarkOf(value: unknown): { readonly quote: string; readonly
   return { quote, offset };
 }
 
-function renderActorStage(value: DshJsonValue): DshContentBlock[] {
+function renderActorStage(value: DshJsonValue, stageTrialOnly: boolean): DshContentBlock[] {
   const result = value as unknown as Record<string, unknown>;
   if (result.ok === false) {
     const blocks = renderFailure(result);
@@ -279,6 +280,16 @@ function renderActorStage(value: DshJsonValue): DshContentBlock[] {
   if (action === 'withdraw') lines.push('撤换完成：候选、选用与在途回执全部作废。');
   if (typeof result.requestsSent === 'boolean') {
     lines.push('', result.requestsSent === true ? '本次演员请求：已发出。' : '本次演员请求：未发出。');
+  }
+  // 仅试读模式追加动作交接短段；旧回包、失败、非 next 或结构异常只省略新增部分，不动旧显示。
+  if (stageTrialOnly) {
+    let hint: string | undefined;
+    try {
+      hint = renderActionReceipt(result);
+    } catch {
+      hint = undefined;
+    }
+    if (hint !== undefined && hint.length > 0) lines.push('', hint);
   }
   return renderLines(lines);
 }
@@ -787,6 +798,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
       maxBeats: options.maxBeats,
       verifyScene: scene => verifySceneFor(entry, scene),
       allowActionText: options.stageTrialOnly === true,
+      ...(options.stageTrialOnly === true ? { stageActionReceipt: true } : {}),
       ...(options.stageTrialOnly === true && options.speechEvidence !== undefined ? { speechEvidence: options.speechEvidence } : {}),
     };
     entry.stage = new ActorStage(deps);
@@ -907,7 +919,7 @@ async function verifySceneFor(entry: StageEntry, scene: StageScene): Promise<{ r
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => renderActorStage(value),
+      render: (_args, value) => renderActorStage(value, options.stageTrialOnly === true),
     },
     async execute(args, exec: DshToolRunContext) {
       const parsed = argsRecord(args);

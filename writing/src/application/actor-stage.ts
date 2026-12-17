@@ -39,6 +39,8 @@ import type {
   StageTrialBindingIdentity,
 } from '../domain/actor-stage.js';
 import type { ActorRuntimeEvidence, ActorRuntimeOutcome, ActorRuntimePort } from './actor-runtime.js';
+import { buildStageActionReceipt } from './stage-action-receipt.js';
+import type { StageActionReceipt } from './stage-action-receipt.js';
 import type { StageSpeechEvidence, StageSpeechRequestFact, StageSpeechSelectionItem } from './stage-speech.js';
 
 /** 给一位人物取本人可用的材料；失败表示缺材料，不再发请求。 */
@@ -81,6 +83,8 @@ export interface ActorStageDeps {
   readonly allowActionText?: boolean;
   /** 仅 stage 试读：本场内实说/实听的临时证据；不写工作记录。 */
   readonly speechEvidence?: StageSpeechEvidence;
+  /** 仅 stage 试读的内部可选开关：成功 next 且有已选动作时附动作交接回执；旧构造默认关。 */
+  readonly stageActionReceipt?: boolean;
 }
 
 /** 调度失败。 */
@@ -116,6 +120,8 @@ export interface ActorStageDispatchResult {
   readonly speechRef?: string;
   /** 上一拍说听组内的稳定逐项引用；只给主写手选择关系，不进演员请求。 */
   readonly speechItems?: readonly StageSpeechSelectionItem[];
+  /** 仅 stage 试读成功 next 且有已选动作时出现：只核对试演收件，不证明动作完成或人物感受。 */
+  readonly actionReceipt?: StageActionReceipt;
 }
 
 /** 选用结果。 */
@@ -902,6 +908,8 @@ export class ActorStage {
     const previousSpeechRef = state.speechRef;
     const originalScene = state.scene;
     const originalBeat = state.beat;
+    // 在 runBeat 覆盖 state.lastRequestFacts 前保留上一拍实际请求事实；来源取证只用这份本次作用域快照。
+    const priorRequestFacts = state.lastRequestFacts;
     const validated = validateDeliveries(state.scene, beat, deliveries, spokenCuts);
     if ('code' in validated) return validated;
     const validatedCuts = validated.spokenCuts ?? [];
@@ -952,6 +960,37 @@ export class ActorStage {
         }
       }
       if ('code' in result) return result;
+      // 新一拍已成功落拍：组合动作交接回执。先确认仍是这次 transition 的结果、场景未换/未撤换/未关闭，
+      // 再用上一拍事实快照、本次已核 views 原序与本次请求事实快照；组合异常只省略新增字段。
+      let actionReceipt: StageActionReceipt | undefined;
+      if (this.deps.stageActionReceipt === true) {
+        try {
+          const currentRequestFacts = state.lastRequestFacts;
+          // runBeat 成功后才写回 state.beat；此处显式取联合类型，避免被前面的占位赋值收窄成 never。
+          const recordedBeat = state.beat as ActorBeat | undefined;
+          const stillThisBeat = this.scenes.get(sceneId) === state
+            && state.transition === transition
+            && state.scene === advancedScene
+            && !state.scene.withdrawn
+            && recordedBeat !== undefined
+            && !recordedBeat.withdrawn
+            && recordedBeat.beat === advancedScene.beat
+            && recordedBeat.epoch === advancedScene.epoch;
+          if (stillThisBeat) {
+            actionReceipt = buildStageActionReceipt({
+              before: originalScene,
+              beat: originalBeat,
+              after: advancedScene,
+              prior: priorRequestFacts,
+              views: validated.perceptions,
+              current: currentRequestFacts,
+            });
+          }
+        } catch {
+          actionReceipt = undefined;
+        }
+      }
+      const receipted = actionReceipt === undefined ? result : { ...result, actionReceipt };
       let updatedSpeech: ReturnType<StageSpeechEvidence['next']> | undefined;
       if (previousSpeechRef !== undefined && this.deps.speechEvidence !== undefined) {
         updatedSpeech = this.deps.speechEvidence.next({
@@ -964,8 +1003,8 @@ export class ActorStage {
       }
       state.speechRef = undefined;
       const retained = updatedSpeech === undefined
-        ? result
-        : { ...result, speechRef: updatedSpeech.ref, speechItems: updatedSpeech.items };
+        ? receipted
+        : { ...receipted, speechRef: updatedSpeech.ref, speechItems: updatedSpeech.items };
       if (validatedCuts.length === 0) return retained;
       return {
         ...retained,
