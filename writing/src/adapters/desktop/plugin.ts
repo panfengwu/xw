@@ -18,6 +18,7 @@ import { createActorPresetManager, DEFAULT_ACTOR_PRESET } from './actor-preset.j
 import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
 import { createActorTool } from './actor-tools.js';
 import { createTrialDeskTool } from './trial-desk.js';
+import { createTrialRevisionTool } from './trial-revision.js';
 import { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { StageSpeechEvidence } from '../../application/stage-speech.js';
 import {
@@ -49,6 +50,11 @@ export interface WritingPluginConfig {
    * 的作者单选经历入口。默认关闭；不是工具参数，也不改任何预置。
    */
   readonly trialDesk?: boolean;
+  /**
+   * 三开关：仅与 stageTrialOnly、trialDesk 同为 true 时注册旧章试改预检工具
+   * `writing_trial_revision`。默认关闭；不是工具参数，也不改任何预置。
+   */
+  readonly trialRevision?: boolean;
   /** 开启正式卡片采用 kind + 正式预览投影（仅正式候选的隔离预设）。 */
   readonly formalCard?: boolean;
   /** Opt in to the protected fragment workspace and preview-only assembly. */
@@ -113,6 +119,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   const stageTrialOnly = config.stageTrialOnly === true;
   // 双开关：两个开关必须同时严格 true；单独 trialDesk 不开放任何入口。
   const trialDesk = stageTrialOnly && config.trialDesk === true;
+  // 三开关：仅 stageTrialOnly、trialDesk、trialRevision 都严格 true 才开放旧章试改预检。
+  const trialRevision = trialDesk && config.trialRevision === true;
   // stageTrialOnly 是独立只试读模式：即使外部误配 formalCard/probeChain，也不得创建正式卡或探针。
   const formalCard = !stageTrialOnly && config.formalCard === true;
   const probeChain = !stageTrialOnly && config.probeChain === true;
@@ -156,6 +164,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   if (worldSandbox) definitions.push(createWorldToolDefinition(ctx));
   // 并行09：双开关时才新增唯一只读案头工具；仍走 omitTools 与原有注册/释放流程。
   if (trialDesk) definitions.push(createTrialDeskTool(ctx));
+  // 并行12：三开关时才新增唯一旧章试改预检工具；仍走 omitTools 与原有注册/释放流程。
+  if (trialRevision) definitions.push(createTrialRevisionTool(ctx));
   // F3–F8：独立演员同样默认关闭。开着才建预设、注册工具；预设本身按需才注册。
   if (characterStage) {
     const actorPreset = config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET;
