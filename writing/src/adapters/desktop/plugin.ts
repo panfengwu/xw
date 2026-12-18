@@ -17,6 +17,7 @@ import { createWorldToolDefinition } from './world-tools.js';
 import { createActorPresetManager, DEFAULT_ACTOR_PRESET } from './actor-preset.js';
 import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
 import { createActorTool } from './actor-tools.js';
+import { createTrialDeskTool } from './trial-desk.js';
 import { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { StageSpeechEvidence } from '../../application/stage-speech.js';
 import {
@@ -43,6 +44,11 @@ export interface WritingPluginConfig {
   readonly probeChain?: boolean;
   /** 人物接戏独立预设：只试读；硬性关闭正式卡/探针并移除正式写入工具。 */
   readonly stageTrialOnly?: boolean;
+  /**
+   * 双开关：仅与 stageTrialOnly 同为 true 时注册只读试读案头并开放绑定演员开场
+   * 的作者单选经历入口。默认关闭；不是工具参数，也不改任何预置。
+   */
+  readonly trialDesk?: boolean;
   /** 开启正式卡片采用 kind + 正式预览投影（仅正式候选的隔离预设）。 */
   readonly formalCard?: boolean;
   /** Opt in to the protected fragment workspace and preview-only assembly. */
@@ -105,6 +111,8 @@ function restrictGlobalTools(ctx: DshHostContext, extraAllowed: readonly string[
  */
 export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): void {
   const stageTrialOnly = config.stageTrialOnly === true;
+  // 双开关：两个开关必须同时严格 true；单独 trialDesk 不开放任何入口。
+  const trialDesk = stageTrialOnly && config.trialDesk === true;
   // stageTrialOnly 是独立只试读模式：即使外部误配 formalCard/probeChain，也不得创建正式卡或探针。
   const formalCard = !stageTrialOnly && config.formalCard === true;
   const probeChain = !stageTrialOnly && config.probeChain === true;
@@ -146,6 +154,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   );
   // F1：世界沙盘是显式选择的能力；默认关闭时不注册工具、不写任何沙盘文件。
   if (worldSandbox) definitions.push(createWorldToolDefinition(ctx));
+  // 并行09：双开关时才新增唯一只读案头工具；仍走 omitTools 与原有注册/释放流程。
+  if (trialDesk) definitions.push(createTrialDeskTool(ctx));
   // F3–F8：独立演员同样默认关闭。开着才建预设、注册工具；预设本身按需才注册。
   if (characterStage) {
     const actorPreset = config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET;
@@ -158,6 +168,7 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
         return ensured.ok ? { ok: true } : { ok: false, code: ensured.code, message: ensured.message };
       },
       stageTrialOnly,
+      trialDesk,
       ...(stageSpeechEvidence === undefined ? {} : { speechEvidence: stageSpeechEvidence }),
       ...(stageActionEvidence === undefined ? {} : { actionEvidence: stageActionEvidence }),
       maxConcurrent: config.actorStage?.maxConcurrent ?? (stageTrialOnly ? 2 : 3),

@@ -14,7 +14,7 @@
  *   不回显路径、记录、正文、上游动态消息或异常；不声明跨文件原子性。
  */
 
-import type { ActorMaterialPort, ActorStageDeps } from './actor-stage.js';
+import type { ActorMaterialPort } from './actor-stage.js';
 import type { CallContext, HasherPort } from './ports.js';
 import type { WritingService } from './writing-service.js';
 import { validateSceneIdentity } from '../domain/actor-stage.js';
@@ -45,8 +45,14 @@ export interface BoundRehearsalDeps {
   readonly hasher: HasherPort;
 }
 
-/** 端口失败沿用 ActorStage 的旧失败形状；这里固定为可核的“待核”，不带上游动态值。 */
-export type BoundRehearsalVerifyScene = NonNullable<ActorStageDeps['verifyScene']>;
+/**
+ * 端口失败沿用 ActorStage 的旧失败形状；这里固定为可核的“待核”，不带上游动态值。
+ * 可选第二参数是当前工具调用的 CallContext；旧调用只传 scene 时行为不变。
+ */
+export type BoundRehearsalVerifyScene = (
+  scene: StageScene,
+  currentCtx?: CallContext,
+) => Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }>;
 
 /** 成功结果严格白名单：内部试演身份、逐人材料端口与复核端口。 */
 export interface BoundRehearsalSuccess {
@@ -806,16 +812,25 @@ export async function prepareBoundRehearsal(
     },
   };
 
-  const verifyScene: BoundRehearsalVerifyScene = async scene => {
+  const verifyScene: BoundRehearsalVerifyScene = async (scene, currentCtx) => {
     try {
       if (!sceneMatches(scene, expected)) return stale();
-      const rechecked: unknown = await runtime.service.recheckStageTrialSceneSnapshot(runtime.ctx, {
+      let checkRuntime = runtime;
+      if (currentCtx !== undefined) {
+        // 新选择/新调度只按当次调用重新固定 ctx；会话或工作区根不符即整份待核。
+        const captured = captureRuntime({ service: runtime.service, hasher: runtime.hasher }, currentCtx);
+        if (captured === undefined
+          || captured.sessionId !== runtime.sessionId
+          || captured.workspaceKey !== runtime.workspaceKey) return stale();
+        checkRuntime = captured;
+      }
+      const rechecked: unknown = await checkRuntime.service.recheckStageTrialSceneSnapshot(checkRuntime.ctx, {
         projectDir: snapshot.projectDir,
         expected: snapshot,
       });
       if (!isPlainRecord(rechecked) || rechecked.ok !== true) return stale();
       if (pickInternal !== undefined) {
-        const again = await loadSelected(runtime, snapshot, pickInternal);
+        const again = await loadSelected(checkRuntime, snapshot, pickInternal);
         if (again === undefined || selectedFingerprint === undefined || again.fingerprint !== selectedFingerprint) {
           return stale();
         }
