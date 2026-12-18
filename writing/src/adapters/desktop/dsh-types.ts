@@ -274,7 +274,10 @@ export interface DshToolDefinition {
 /** 工具注册表（`ctx.tools` 里本插件使用的部分）。 */
 export interface DshToolsRegistry {
   register(definition: DshToolDefinition): () => void;
-  definitions(): readonly DshToolDefinition[];
+  /** 0.2 旧桌面注册表。 */
+  definitions?(): readonly DshToolDefinition[];
+  /** 0.3 的原生根注册表；不传 agent 查询全局候选。 */
+  getAll?(): readonly { readonly name: string }[];
   restrict(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void;
   guard?(check: (exec: Pick<DshToolRunContext, 'agent'> & { readonly name: string; readonly arguments: unknown }) => string | undefined): () => void;
 }

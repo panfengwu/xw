@@ -95,11 +95,24 @@ export interface WritingPluginConfig {
 /**
  * 把预设里其它全局工具挡在写作会话之外：写作闭环只暴露本插件工具与预设自带的
  * 只读材料工具。全局工具名取自实时注册表，避免写死平台相关名称。
- * 拿不到注册表视图时保持原样，不影响插件激活。
+ * 0.2 保留旧 deny 行为；0.3 对继承工具用 allow，作用域自己的工具仍由宿主管理。
  * @param ctx 插件上下文。
  */
 function restrictGlobalTools(ctx: DshHostContext, extraAllowed: readonly string[] = []): void {
   const allowed = new Set([...ALLOWED_GLOBAL_TOOLS, ...extraAllowed]);
+  if (typeof ctx.tools.definitions !== 'function') {
+    // 新宿主只接受实际存在的继承工具名。没有视图也不放宽；作用域限制失败则让宿主报告。
+    const allow = new Set<string>();
+    try {
+      for (const { name } of ctx.tools.getAll?.() ?? []) {
+        if (allowed.has(name)) allow.add(name);
+      }
+    } catch {
+      allow.clear();
+    }
+    ctx.tools.restrict({ allow: [...allow] });
+    return;
+  }
   try {
     const definitions = ctx.tools.definitions();
     const deny = definitions
