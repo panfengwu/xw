@@ -271,6 +271,12 @@ export interface DshToolDefinition {
   };
 }
 
+/** 0.3 原生根从宿主收到的注册项视图。这里保留定义对象本身，不重建工具。 */
+export interface DshToolView {
+  get(name: string, scope?: object): { readonly name: string } | undefined;
+  getAll(scope?: object): readonly { readonly name: string }[];
+}
+
 /** 工具注册表（`ctx.tools` 里本插件使用的部分）。 */
 export interface DshToolsRegistry {
   register(definition: DshToolDefinition): () => void;
@@ -278,6 +284,8 @@ export interface DshToolsRegistry {
   definitions?(): readonly DshToolDefinition[];
   /** 0.3 的原生根注册表；不传 agent 查询全局候选。 */
   getAll?(): readonly { readonly name: string }[];
+  /** 0.3：只在当前预设选择根；宿主负责注册项的注入和生命周期。 */
+  setRoot?(root: DshToolView & { include(view: DshToolView): () => void }): () => void;
   restrict(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void;
   guard?(check: (exec: Pick<DshToolRunContext, 'agent'> & { readonly name: string; readonly arguments: unknown }) => string | undefined): () => void;
 }

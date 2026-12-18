@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
  * 里声明的接口形状。
  */
 
-import type { DshHostContext } from './dsh-types.js';
+import type { DshHostContext, DshToolView } from './dsh-types.js';
 import { registerBundledSkills } from './bundled-skills.js';
 import { installChapterReadNotes } from './chapter-read-notes.js';
 import { OpeningTrials } from '../../application/opening-trial.js';
@@ -93,12 +93,37 @@ export interface WritingPluginConfig {
 }
 
 /**
- * 把预设里其它全局工具挡在写作会话之外：写作闭环只暴露本插件工具与预设自带的
- * 只读材料工具。全局工具名取自实时注册表，避免写死平台相关名称。
- * 0.2 保留旧 deny 行为；0.3 对继承工具用 allow，作用域自己的工具仍由宿主管理。
- * @param ctx 插件上下文。
+ * 0.3 的预设是 Agent 的父作用域，不是 Agent 自己。父层 restrict(allow)
+ * 也会把该层的写作工具从子层抹去。改由预设自己的原生根在遮蔽解析后筛选，
+ * 清单、单项查找和执行共用同一判据。根内只能读宿主交给 include 的视图。
  */
-function restrictGlobalTools(ctx: DshHostContext, extraAllowed: readonly string[] = []): void {
+function presetRoot(own: ReadonlySet<object>, globals: ReadonlySet<string>) {
+  let source: DshToolView | undefined;
+  const companions = new Set(['read', 'ask_user_question', 'skill']);
+  function visible(tool: { readonly name: string }): boolean {
+    if (own.has(tool)) return true;
+    // 仅保留预设配套的本地定义；缺行时不能借同名全局工具补位。
+    if (companions.has(tool.name) && source?.get(tool.name) !== tool) return true;
+    return globals.has(tool.name);
+  }
+  return {
+    include(view: DshToolView) {
+      if (source) throw new Error('写作预设只能使用一份宿主工具视图');
+      source = view;
+      return () => { if (source === view) source = undefined; };
+    },
+    get(name: string, scope?: object) {
+      const tool = source?.get(name, scope);
+      return tool && visible(tool) ? tool : undefined;
+    },
+    getAll(scope?: object) {
+      return source?.getAll(scope).filter(visible) ?? [];
+    },
+  };
+}
+
+/** 0.2 保留原 deny；0.3 区分真实预设与直接挂到单个 Agent 的用法。 */
+function restrictGlobalTools(ctx: DshHostContext, own: ReadonlySet<object>, extraAllowed: readonly string[]): void {
   const allowed = new Set([...ALLOWED_GLOBAL_TOOLS, ...extraAllowed]);
   if (typeof ctx.tools.definitions !== 'function') {
     // 新宿主只接受实际存在的继承工具名。没有视图也不放宽；作用域限制失败则让宿主报告。
@@ -110,7 +135,11 @@ function restrictGlobalTools(ctx: DshHostContext, extraAllowed: readonly string[
     } catch {
       allow.clear();
     }
-    ctx.tools.restrict({ allow: [...allow] });
+    if (typeof ctx.tools.setRoot === 'function' && ctx.get('agentPresets')) {
+      ctx.tools.setRoot(presetRoot(own, allow));
+    } else {
+      ctx.tools.restrict({ allow: [...allow] });
+    }
     return;
   }
   try {
@@ -215,8 +244,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
     if (typeof ctx.effect === 'function') ctx.effect(install, 'writing-core: stage trial tool guard');
     else install();
   }
-  for (const definition of definitions) {
-    if (omitted.has(definition.name)) continue;
+  const registered = definitions.filter(definition => !omitted.has(definition.name));
+  for (const definition of registered) {
     if (typeof ctx.effect === 'function') {
       ctx.effect(() => ctx.tools.register(definition), `writing-core:${definition.name}`);
     } else {
@@ -226,7 +255,7 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   if (probeChain) installProbeChain(ctx, probeRuntime);
   if (formalCard) installFormalCard(ctx, probeRuntime);
   // 人物接戏模式即使外层沿用 skill + propose_action，也只保留 skill；正式卡入口硬关闭。
-  restrictGlobalTools(ctx, stageTrialOnly
+  restrictGlobalTools(ctx, new Set(registered), stageTrialOnly
     ? (config.allowGlobalTools ?? []).filter(name => name === 'skill')
     : config.allowGlobalTools ?? []);
 }
