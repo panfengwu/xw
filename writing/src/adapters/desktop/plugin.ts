@@ -20,6 +20,7 @@ import { createActorTool } from './actor-tools.js';
 import { createTrialDeskTool } from './trial-desk.js';
 import { createTrialRevisionTool } from './trial-revision.js';
 import { createTrialProgressTool } from './trial-progress-tool.js';
+import { CHAPTER_TRIAL_TOOL, createContinuityTool } from './continuity-tool.js';
 import { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { StageSpeechEvidence } from '../../application/stage-speech.js';
 import {
@@ -67,6 +68,11 @@ export interface WritingPluginConfig {
    * 默认关闭；不是工具参数，也不改任何预置。
    */
   readonly trialProgress?: boolean;
+  /**
+   * 普通写作续章试读：仅与 openingTrial、trialProgress 同为 true 且非 stage 时，
+   * 额外注册 `writing_trial_chapter`。默认关闭；不创建第二份进度，不采用不登记。
+   */
+  readonly trialChapter?: boolean;
   /** 仅写作预设：为已完整读取的章节附一条同版定位材料，不改变宿主 read 的原始结果。 */
   readonly chapterReadNotes?: boolean;
   /**
@@ -191,6 +197,11 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
     ...(config.omitTools ?? []),
     ...(stageTrialOnly ? ['writing_adopt', 'writing_project_init', 'writing_backfill_apply', 'writing_write_file', 'writing_edit_file', 'writing_delete_file'] : []),
   ]);
+  // F02：只有普通三开关均开，且首章、进度与续章工具都未被 omit，才新增续章入口。
+  const trialChapter = trialProgress && config.trialChapter === true
+    && !omitted.has('writing_trial_progress')
+    && !omitted.has('writing_opening_trial')
+    && !omitted.has(CHAPTER_TRIAL_TOOL);
   const openingTrials = openingTrial ? new OpeningTrials({
     hash: text => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`,
     nextId: prefix => `${prefix}-${randomUUID()}`,
@@ -209,6 +220,14 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
     : undefined;
   // 进度工具先建：把真实成功审核/交付观察器交给旧入口，再把工具并入同一注册流程。
   const trialProgressRuntime = trialProgress ? createTrialProgressTool(ctx) : undefined;
+  // 续章入口必须复用同一个 runtime.books；不创建第二份进度，也不提前建立演员预设。
+  const trialChapterRuntime = trialChapter && trialProgressRuntime !== undefined
+    ? createContinuityTool(ctx, {
+      books: trialProgressRuntime.books,
+      actorPreset: config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET,
+      actorTimeoutMs: config.actorStage?.timeoutMs ?? 90_000,
+    })
+    : undefined;
   const readOnly = { characterProfiles, plotlineLedger };
   const definitions = createWritingToolDefinitions(
     ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence, previewBasis, stageActionEvidence,
@@ -222,6 +241,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   if (trialRevision) definitions.push(createTrialRevisionTool(ctx));
   // A1a：普通写作额外注册唯一试读进度工具；仍走 omitTools 与原有注册/释放流程。
   if (trialProgressRuntime !== undefined) definitions.push(trialProgressRuntime.tool);
+  // F02：只有普通三开关才多出唯一续章试读入口；仍走 omitTools 与同一释放流程。
+  if (trialChapterRuntime !== undefined) definitions.push(trialChapterRuntime.tool);
   // F3–F8：独立演员同样默认关闭。开着才建预设、注册工具；预设本身按需才注册。
   if (characterStage) {
     const actorPreset = config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET;
@@ -267,7 +288,10 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
     }
   }
   if (trialProgressRuntime !== undefined && typeof ctx.effect === 'function') {
-    ctx.effect(() => () => trialProgressRuntime.dispose(), 'writing-core: trial progress runtime');
+    ctx.effect(() => () => {
+      trialChapterRuntime?.dispose();
+      trialProgressRuntime.dispose();
+    }, 'writing-core: trial progress runtime');
   }
   if (probeChain) installProbeChain(ctx, probeRuntime);
   if (formalCard) installFormalCard(ctx, probeRuntime);

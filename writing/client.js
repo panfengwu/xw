@@ -441,6 +441,22 @@ window.__ModuleLoader__.load({
       h('pre', { style: { whiteSpace: 'pre-wrap', fontFamily: 'inherit', margin: '0' } }, preview.text))));
     }
 
+    function ChapterTrialSlot(props) {
+      // 普通“写作”的续章试读只读展示：只认已提交投影，不触发任何采用动作。
+      const turn = props.turn?.turn;
+      const previews = props.useProjection('writingChapterTrial', view =>
+        Number.isSafeInteger(turn) && turn > 0 ? view?.byTurn?.[String(turn)] : undefined);
+      if (!Array.isArray(previews) || previews.length === 0) return null;
+      return h(React.Fragment, null, previews.map(preview => h('div', {
+        'data-chapter-trial': 'preview', 'data-chapter-trial-draft-id': preview.draftId,
+        'data-chapter-trial-order': preview.order, key: preview.callId,
+        style: { padding: '10px 12px', border: '1px solid var(--dsw-alias-border-color)', borderRadius: '8px', margin: '8px 0' },
+      },
+      h('div', { style: { fontSize: '12px', opacity: 0.75, marginBottom: '6px' } },
+        `续章试读 · 第${String(preview.order)}章 · ${preview.chapterTitle}`),
+      h('pre', { style: { whiteSpace: 'pre-wrap', fontFamily: 'inherit', margin: '0' } }, preview.text))));
+    }
+
     return {
       inject: ['slots', 'remote'],
       action: ACTION,
@@ -455,6 +471,7 @@ window.__ModuleLoader__.load({
       FormalSlot,
       OpeningTrialSlot,
       StageTrialSlot,
+      ChapterTrialSlot,
       apply(ctx) {
         ctx.inject(['remote.actionCards'], inner => {
           actionCardsRemote = inner.remote.actionCards;
@@ -473,6 +490,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail', id: '@local/dsh-writing:stage-trial', order: 88,
         }, StageTrialSlot));
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail', id: '@local/dsh-writing:chapter-trial', order: 87,
+        }, ChapterTrialSlot));
       },
     };
   },

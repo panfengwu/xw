@@ -13,7 +13,6 @@ import type {
   ChapterPort,
   ChildDraft,
   Code,
-  CreateLine,
   Edition,
   Key,
   ReadPort,
@@ -235,7 +234,15 @@ function makeExcerpt(text: string, others: readonly string[]): string {
  * 在端口当前书位（即本次锁定的父版）之上开一组候选操作。
  * 每次调用都是新的候选组；跨会话恢复只靠端口当前书位，不保留额外缓存。
  */
-export const createChapterLine: CreateLine = (port: ChapterPort): ChapterLine => {
+export type ResettableChapterLine = ChapterLine & {
+  /**
+   * 显式的新动作才可重新发起已经被作者取消/失效的那次问选。
+   * 不自动调用；旧的无参数调用与既有拒绝缓存保持不变。
+   */
+  readonly newAction: () => void;
+};
+
+export const createChapterLine = (port: ChapterPort): ResettableChapterLine => {
   const drafts = new Map<string, DraftState>();
   const cards = new Map<string, CardState>();
   /** 每份稿当前合格的那张卡（重审或重展示后旧卡被换下）。 */
@@ -286,7 +293,7 @@ export const createChapterLine: CreateLine = (port: ChapterPort): ChapterLine =>
     }
   }
 
-  const line: ChapterLine = {
+  const line: ResettableChapterLine = {
     async start(): Promise<Result<Selected>> {
       if (!portCallable()) return fail('invalid');
       if (locked !== null) {
@@ -511,6 +518,12 @@ export const createChapterLine: CreateLine = (port: ChapterPort): ChapterLine =>
       // actual question, failed CAS or cancellation automatically.
       if (!offered || result.ok) choosePromise = null;
       return result.ok ? { ok: true, value: cloneSelected(result.value) } : { ...result };
+    },
+
+    newAction(): void {
+      if (committed !== undefined) return;
+      choosePromise = null;
+      offered = false;
     },
   };
   return line;

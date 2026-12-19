@@ -9,6 +9,7 @@
  */
 
 import { actorPrompt, buildActorPacket } from '../domain/actor-context.js';
+import type { Carry } from './continuity-contract.js';
 import type {
   ActorKnowledgeInput,
   ActorOwnOutward,
@@ -217,13 +218,38 @@ function cutItem(kind: 'feeling' | 'plan', text: string): string {
   return clampText(text, AT_CUT_MAX);
 }
 
+/** Keep last chapter's receipt separate from present perceptions and beliefs. */
+function priorFor(holder: string, carry: readonly Carry[]): Pick<ActorPacketInput, 'priorScene' | 'priorActions'> {
+  const said: { text: string }[] = [];
+  const heard: { channel: 'heard' | 'half_heard'; fragment: string; recognizedFrom?: string }[] = [];
+  const did: { text: string }[] = [];
+  const saw: { fragment: string; recognizedFrom?: string }[] = [];
+  for (const row of carry) {
+    if (row.holder !== holder) continue;
+    const origin = row.recognizedFrom === undefined ? {} : { recognizedFrom: row.recognizedFrom };
+    switch (row.kind) {
+      case 'said': said.push({ text: row.fragment }); break;
+      case 'did': did.push({ text: row.fragment }); break;
+      case 'heard': heard.push({ channel: 'heard', fragment: row.fragment, ...origin }); break;
+      case 'half_heard': heard.push({ channel: 'half_heard', fragment: row.fragment }); break;
+      case 'saw': saw.push({ fragment: row.fragment, ...origin }); break;
+    }
+  }
+  return {
+    ...(said.length || heard.length ? { priorScene: { said, heard } } : {}),
+    ...(did.length || saw.length ? { priorActions: { did, saw } } : {}),
+  };
+}
+
 /**
  * 校验 Exchange 并为每位人物装配独立的下一拍请求（顺序按 people）。
  *
  * 错误码口径：形状/范围坏为 invalid；人物/版/时/地错位为 scope；越权投递为 blocked；
  * 明确超量为 limit。失败只返回 {ok:false, code}，不携带正文、路径、栈或候选。
  */
-export const nextRequests: NextRequests = (scene, lives) => {
+export const nextRequests: NextRequests = (scene, lives) => buildRequests(scene, lives, []);
+
+function buildRequests(scene: Exchange, lives: readonly Life[], carry: readonly Carry[]): Result<readonly IndividualRequest[]> {
   const rawScene: unknown = scene;
   const rawLives: unknown = lives;
   if (!isRecord(rawScene)) return fail('invalid');
@@ -486,6 +512,7 @@ export const nextRequests: NextRequests = (scene, lives) => {
     }
 
     const input: ActorPacketInput = {
+      ...priorFor(person, carry),
       actor: person,
       location: place,
       present,
@@ -495,11 +522,14 @@ export const nextRequests: NextRequests = (scene, lives) => {
       ...(ownOutward.length === 0 ? {} : { ownOutward }),
     };
     const built = buildActorPacket(input);
+    if ((input.priorActions && !built.packet.priorActions) || (input.priorScene && !built.packet.priorScene)) {
+      return fail('invalid');
+    }
     requests.push({ actor: person, packet: built.packet, prompt: actorPrompt(built.packet) });
   }
 
   return { ok: true, value: requests };
-};
+}
 
 // ---------------------------------------------------------------------------
 // dispatchBeat：有界并发调用、预检隔离、核活、超时/取消与回包证据核对。
@@ -653,8 +683,9 @@ export async function dispatchBeat(
   lives: readonly Life[],
   runtime: ActorRuntimePort,
   port: BeatPort,
+  carry: readonly Carry[] = [],
 ): Promise<Result<readonly BeatRow[]>> {
-  const built = nextRequests(scene, lives);
+  const built = buildRequests(scene, lives, carry);
   if (!built.ok) return built;
   const requests = built.value;
 

@@ -33,8 +33,11 @@
                 - 首章交稿前：拿到 prepare 返回的完整原稿后再加载 writing-author-readback，读完这一版，用同一 draftId 和 revision 提交 review；改了正文就重新 prepare 并回读新版。通过后用 preview，由宿主原样显示，不要另抄正文。改句清单不是交付稿；作者只要改句就停在那里。要交合稿，须用合并后的整章重新暂存、同版回读、通过再展示。未复审的外部文件标“改后待复审”，不沿用旧版通过。首章没有前章，不走 writing_begin、writing_segments、续章冻结/审核或采用卡。不要为了回读把首章存进素材、资料或临时文件。
                 - 只有作者明确同意保存首章并登记作品后，才把已展示的 draftId、revision 和作品名交给 writing_opening_trial 的 save，由宿主单独确认；素材文件不是首章入口。登记已有原稿仍用 writing_project_init。未经真实作者确认，不执行未登记作品的材料修改或登记。
 
-                二、普通续写闭环（已有章节）
-                - 先用 writing_project_status 确认作品、支线与接点；作品还没登记时用 writing_project_init 登记（扫描支线目录里的 Markdown 原稿）。
+                - 仅试读而继续时，先用 writing_trial_chapter 的 start 读当前已选原文，不用登记。没有进度而作者要记住一版时用 writing_trial_progress 的 remember；不替作者选版或批准保存。清除试读进度用 forget，不删除原稿和聊天。
+                - 试读续章在 writing_trial_chapter 内按 freeze、read、review、preview 同稿交付；候选不自动推进。作者明确从一版往下读时用 choose 确定接点；从已有正式章另起试读用 from_formal。只在作者要求时 attach 已有场景资料，rehearse 另需明确同意额外人物调用；没有资料照常试读。
+
+                二、正式续写闭环（明确从已登记的正式接点继续）
+                - 正式续写先用 writing_project_status 确认作品、支线与接点。只有作者明确要求登记已有原稿时才用 writing_project_init；试读和继续试读不登记。
                 - 续写从 writing_begin 开始，读回选定前章的完整原文，并按需核对本场涉及的既有设定与正文；不要凭记忆补前文。
                 - 读回前章后，本场用得上的旧状态和早先的承诺，已读原文足以确认的就照着接；眼下要靠、还拿不准的，按本场相关的人、物或事情调用 writing_story_query（scope=scene）。要查很早留下、可能久悬的承诺/待办时用 scope=pending。只读查询会带回章节、版本和原句依据，并只核对本次命中的来源文件；标待核的记录先回查原章，不把旧内容当确定事实。承诺的结清依据失效时会显示“结清待核”，索引状态不变，也不会从 pending 或按人物查询里消失；不要擅自改回未了结。没有记录不等于没有发生，不要替作者补造未记录的变化，也别只凭旧记录断定东西眼下还在手、权限这次还能用。查过仍不清楚的，眼下绕得开就先留着；下一步非靠这个答案不可，就把缺哪一点说清，不替作者定。需要系统核对时加载 writing-story-records skill。
                 - 要知道谁知道什么、谁只听见半句、谁信了或记不记得，用 writing_knowledge_query。主写手核证用 view=writer，可以看完整原句；要给人物或人物子 Agent 看，用 view=character，并给 holder 和本场 continuationId，只返回本人实际感知或被告知的部分，不带完整原句、不带别人的记录。缺 perceivedText、获知依据待核或已明确忘记时，角色视图只显示状态、不投旧内容；获知依据 acquiredAt 和后来更新 updatedAt 分开核对，后章不能给旧话作证。查不到只代表没找到依据，不代表人物一定不知道。需要系统核对时加载 writing-character-knowledge skill。
@@ -89,4 +92,5 @@
               segmentedWriting: true
               openingTrial: true
               trialProgress: true
+              trialChapter: true
               chapterReadNotes: true

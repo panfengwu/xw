@@ -5,6 +5,7 @@ import type {
   DshHostContext,
   DshJsonValue,
   DshToolDefinition,
+  DshToolRunContext,
 } from './dsh-types.js';
 import {
   PROJECT_DIR_PROPERTY,
@@ -20,8 +21,16 @@ import {
   toJson,
 } from './tools.js';
 import { openingScope } from '../../application/opening-trial.js';
+import type { BookAccess } from '../../application/continuity-contract.js';
+import type { Code } from '../../domain/series-contract.js';
 import { createTrialSelection, type OpeningProgressObserver } from '../../application/trial-progress.js';
 import { createTrialProgressHost } from './trial-progress-host.js';
+import {
+  createContinuityBookAccess,
+  isContinuityRecord,
+  resolveBookScope,
+  sameStoredRecord,
+} from './continuity-book.js';
 import {
   TRIAL_CONSENT_REMEMBER,
   TRIAL_CONSENT_TRIAL_ONLY,
@@ -97,6 +106,31 @@ const mappedScopeFailure = (reason: { readonly code: string }): TrialProgressFai
   return failure(TRIAL_ERROR_UNAVAILABLE, '无法核对当前工作区内的项目目录，试读进度暂不可用');
 };
 
+/** 书位适配的固定业务码 → 旧工具固定业务码；不暴露路径、正文或内部标识。 */
+function failureFromBookCode(code: Code): TrialProgressFailure {
+  switch (code) {
+    case 'missing':
+      return failure(TRIAL_ERROR_MISSING, '没有这本书的试读进度记录');
+    case 'declined':
+      return failure(TRIAL_ERROR_DECLINED, '操作已取消');
+    case 'conflict':
+      return failure(TRIAL_ERROR_CONFLICT, '试读进度已变化或存在冲突，未变更；请重新确认后再试');
+    case 'stale':
+      return failure(TRIAL_ERROR_STALE, '试读进度记录已失效或与当前状态不一致，未变更；请重新选择');
+    case 'invalid':
+      return failure(TRIAL_ERROR_INVALID, '试读进度记录或请求不合法，未变更');
+    case 'scope':
+      return failure(TRIAL_ERROR_INVALID, '当前会话或项目范围不合法，未变更');
+    case 'blocked':
+      return failure(TRIAL_ERROR_STALE, '当前状态已阻断该试读进度操作，未变更');
+    case 'limit':
+      return failure(TRIAL_ERROR_UNAVAILABLE, '试读进度超出可处理范围，未变更');
+    case 'unavailable':
+    default:
+      return failure(TRIAL_ERROR_UNAVAILABLE, '试读进度存储暂不可用，未变更任何进度');
+  }
+}
+
 interface CommittedPreviewRow {
   readonly callId: string;
   readonly draftId: string;
@@ -169,7 +203,7 @@ function renderTrialProgress(value: DshJsonValue): DshContentBlock[] {
       + '===== 已保存试读原文开始 =====\n'
       + String(result.text)
       + '\n===== 已保存试读原文结束 =====\n\n'
-      + '只给主笔读回；未登记、未采用，不自动起下一章。',
+      + '只给主笔读回；未采用、不改正式稿，不自动起下一章。',
     )];
   }
   if (result.action === 'remember') {
@@ -181,6 +215,8 @@ function renderTrialProgress(value: DshJsonValue): DshContentBlock[] {
 export interface TrialProgressToolRuntime {
   readonly tool: DshToolDefinition;
   readonly observer: OpeningProgressObserver;
+  /** F02：同一书位（books 表 / 同键 / 同许可）上的连续书位访问。 */
+  readonly books: BookAccess<DshToolRunContext>;
   readonly dispose: () => void;
 }
 
@@ -277,6 +313,17 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
       return typeof service?.get === 'function' && service.get.call(service, agent.session) === cwd;
     } catch { return false; }
   };
+  const books = createContinuityBookAccess({
+    ctx,
+    host,
+    selection,
+    isDisposed: () => disposed,
+    active,
+    epochOf: (projectIdentity: string): number => epochs.get(projectIdentity) ?? 0,
+    advanceEpoch: (projectIdentity: string): void => {
+      epochs.set(projectIdentity, (epochs.get(projectIdentity) ?? 0) + 1);
+    },
+  });
   const matchingBooks = (books: TrialBooksTable, scope: TrialScopeIdentity): FoundRecord[] => {
     const found: FoundRecord[] = [];
     for (const [key, record] of books.entries()) {
@@ -334,6 +381,10 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
     const existing = rows[0];
     if (existing !== undefined && existing.record.workspaceId !== binding.workspaceId) {
       return failure(TRIAL_ERROR_CONFLICT, '同路径存在旧工作区的试读进度记录，未自动认领或覆盖');
+    }
+    // v2/已进入续章的同一书位不能被旧首章 remember 静默覆盖成首章。
+    if (existing !== undefined && isContinuityRecord(existing.record)) {
+      return failure(TRIAL_ERROR_CONFLICT, '本书试读进度已续章或已绑定资料，旧首章记住不能覆盖；请用续章试读入口');
     }
     if (!active(agent, cwd, signal)) return failure(TRIAL_ERROR_DECLINED, '操作已取消');
     if (existing && !authentic(existing, scope, binding)) return failure(TRIAL_ERROR_STALE, '进度身份不一致，未覆盖');
@@ -425,35 +476,6 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
     return { ok: true, action: 'remember', remembered: true, formalStateWritten: false };
   };
 
-  const resume = async (scope: TrialScopeIdentity, binding: TrialWorkspaceInfo): Promise<TrialProgressResult> => {
-    let rows: readonly FoundRecord[];
-    try {
-      rows = await findBook(scope);
-    } catch (error) {
-      return storageFailure(error);
-    }
-    if (rows.length === 0) return failure(TRIAL_ERROR_MISSING, '没有这本书的试读进度记录');
-    if (rows.length > 1) return failure(TRIAL_ERROR_CONFLICT, '本书存在多条试读进度记录，未恢复；请人工核对');
-    const found = rows[0];
-    if (found === undefined) return failure(TRIAL_ERROR_MISSING, '没有这本书的试读进度记录');
-    if (found.key !== found.record.bookId) return failure(TRIAL_ERROR_STALE, '书位与记录不符');
-    const verified = selection.verifyRecord(found.record, {
-      workspaceId: binding.workspaceId,
-      canonicalDirDigest: selection.dirDigest(binding.workspaceId, scope.projectIdentity),
-      trialLine: TRIAL_LINE,
-      consentVersion: TRIAL_CONSENT_VERSION,
-    });
-    if ('ok' in verified) return verified;
-    return {
-      ok: true,
-      action: 'resume',
-      chapterTitle: verified.chapterTitle,
-      text: verified.text,
-      revision: verified.revision,
-      formalStateWritten: false,
-    };
-  };
-
   const forget = async (
     callCtx: Awaited<ReturnType<typeof callContext>>,
     scope: TrialScopeIdentity,
@@ -472,9 +494,8 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
     if (rows.length > 1) return failure(TRIAL_ERROR_CONFLICT, '本书存在多条试读进度记录，未清除；请人工核对');
     const found = rows[0];
     if (found === undefined) return failure(TRIAL_ERROR_MISSING, '没有这本书的试读进度记录');
-    if (!authentic(found, scope, binding)) {
-      return failure(TRIAL_ERROR_STALE, '进度记录属于旧工作区，未清除');
-    }
+    // 清除只认本书位这一条试读记录：即使资料或正式锚已漂移、记录校验已失效，也允许
+    // 作者一次确认后撤掉它；能不能撤销不由材料或正式索引决定。清除不碰正式稿。
     const outcome = await host.askBlocking({
       id: TRIAL_QUESTION_FORGET,
       question: '清除本书试读进度？',
@@ -487,12 +508,14 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
     if (answer === undefined || answer.selected[0] !== TRIAL_FORGET_CONFIRM) {
       return failure(TRIAL_ERROR_DECLINED, '作者未确认清除');
     }
-    const reScope = await openingScope(callCtx, scope.projectDir);
-    if ('ok' in reScope || reScope.key !== scope.key) {
+    const reScope = await resolveBookScope(callCtx, scope.projectDir);
+    if (!reScope.ok || reScope.value.key !== scope.key
+      || reScope.value.projectIdentity !== scope.projectIdentity) {
       return failure(TRIAL_ERROR_STALE, '目标状态已变化，未清除试读进度');
     }
     const reBinding = await host.resolveWorkspace(cwd);
-    if (reBinding === undefined || reBinding.workspaceId !== binding.workspaceId || reBinding.status !== 'ok') {
+    if (reBinding === undefined || reBinding.workspaceId !== binding.workspaceId
+      || reBinding.canonicalPath !== binding.canonicalPath || reBinding.status !== 'ok') {
       return failure(TRIAL_ERROR_STALE, '工作区状态已变化，未清除试读进度');
     }
     let reRows: readonly FoundRecord[];
@@ -502,23 +525,22 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
       return storageFailure(error);
     }
     const current = reRows[0];
-    if (current === undefined || current.key !== found.key) {
+    if (reRows.length !== 1 || current === undefined || current.key !== found.key
+      || !sameStoredRecord(current.record, found.record)) {
       return failure(TRIAL_ERROR_CONFLICT, '试读进度已变化，未清除；请重新确认');
-    }
-    if (current.record.revisionCount !== found.record.revisionCount) {
-      return failure(TRIAL_ERROR_CONFLICT, '试读进度已更新，未清除；请重新确认');
     }
     try {
       const refused = await host.withBooks(async books => {
-        const check = await openingScope(callCtx, scope.projectDir);
-        const ws = await host.resolveWorkspace(cwd);
+        if (disposed) return failure(TRIAL_ERROR_UNAVAILABLE, '试读进度存储暂不可用，未变更任何进度');
         if (!active(agent, cwd, signal)) return failure(TRIAL_ERROR_DECLINED, '操作已取消');
+        const check = await resolveBookScope(callCtx, scope.projectDir);
+        const ws = await host.resolveWorkspace(cwd);
         const now = matchingBooks(books, scope);
         const row = now[0];
-        if ('ok' in check || check.key !== scope.key || ws?.workspaceId !== binding.workspaceId
-          || ws.canonicalPath !== binding.canonicalPath || ws.status !== 'ok'
-          || now.length !== 1 || !row || row.key !== found.key || !authentic(row, scope, binding)
-          || row.record.checksum !== found.record.checksum) {
+        if (!check.ok || check.value.key !== scope.key || check.value.projectIdentity !== scope.projectIdentity
+          || ws?.workspaceId !== binding.workspaceId || ws.canonicalPath !== binding.canonicalPath
+          || ws.status !== 'ok' || now.length !== 1 || !row || row.key !== found.key
+          || !sameStoredRecord(row.record, found.record)) {
           return failure(TRIAL_ERROR_CONFLICT, '进度已变化，未清除');
         }
         await books.remove(found.key, found.record.revisionCount);
@@ -534,7 +556,7 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
 
   const tool: DshToolDefinition = {
     name: TRIAL_PROGRESS_TOOL,
-    description: '未登记新作的首章试读进度（仅试读，不登记、不采用）：remember 在作者选择后记住本次已交付的某一版首章，resume 换会话读回原文，forget 经作者确认后清除本机进度。只接受 action 与可选 projectDir；版本与选择只由宿主问答决定，工具参数不能代选。没有作者许可不持久化；清除不删原聊天。',
+    description: '普通写作试读进度（仅试读，不登记、不采用、不改正式稿）：remember 在作者选择后记住本次已交付的某一版首章，resume 换会话读回当前试读章原文（包括经续章试读推进后的当前章），forget 经作者确认后一次清除本机试读进度。只接受 action 与可选 projectDir；版本与选择只由宿主问答决定，工具参数不能代选。没有作者许可不持久化；清除不删原聊天。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -543,7 +565,7 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
         action: {
           type: 'string',
           enum: [...TRIAL_PROGRESS_ACTIONS],
-          description: 'remember=记住当前已交付的首章试稿；resume=读回已保存进度；forget=清除本书进度',
+          description: 'remember=记住当前已交付的首章试稿；resume=读回当前试读章原文；forget=清除本书试读进度',
         },
         projectDir: PROJECT_DIR_PROPERTY,
       },
@@ -567,9 +589,22 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
         return toJson(failure(TRIAL_ERROR_DECLINED, '试读进度只在根会话操作；子会话不能记住、恢复或清除进度'));
       }
       const callCtx = await callContext(runtime);
-      const scopeResult = await openingScope(callCtx, optionalString(parsed, 'projectDir'));
-      if ('ok' in scopeResult) return toJson(mappedScopeFailure(scopeResult));
-      const scope = scopeResult;
+      const projectDirArg = optionalString(parsed, 'projectDir');
+      let scope: TrialScopeIdentity;
+      if (action === 'remember') {
+        // 旧首章 remember 仍只用于未登记项目；已登记项目不得静默转为试读首章。
+        const scopeResult = await openingScope(callCtx, projectDirArg);
+        if ('ok' in scopeResult) return toJson(mappedScopeFailure(scopeResult));
+        scope = scopeResult;
+      } else {
+        // resume / forget 需要覆盖已登记正式接点上的试读记录；目录与作用域核验同源。
+        const scopeResult = await resolveBookScope(callCtx, projectDirArg);
+        if (!scopeResult.ok) {
+          if (scopeResult.code === 'invalid') return toJson(failure(TRIAL_ERROR_INVALID, '项目目录不合法'));
+          return toJson(failureFromBookCode(scopeResult.code));
+        }
+        scope = scopeResult.value;
+      }
       const cwd = runtime.workingDirectory.get(agent.session);
       const binding = await host.resolveWorkspace(cwd);
       if (binding === undefined) {
@@ -590,16 +625,19 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
         const run = action === 'remember' ? remember : forget;
         return toJson(await selection.guardShared(identity, () => run(callCtx, scope, binding, cwd, agent, exec.signal)));
       }
-      const before = epoch(scope);
-      const restored = await resume(scope, binding);
-      if (!restored.ok) return toJson(restored);
-      const check = await openingScope(callCtx, scope.projectDir);
-      const ws = await host.resolveWorkspace(cwd);
-      if (!active(agent, cwd, exec.signal) || before !== epoch(scope) || 'ok' in check || check.key !== scope.key
-        || ws?.workspaceId !== binding.workspaceId || ws.canonicalPath !== binding.canonicalPath || ws.status !== 'ok') {
-        return toJson(failure(TRIAL_ERROR_STALE, '进度状态已变，未交付正文'));
-      }
-      return toJson(restored);
+      // resume：同一书位适配读回当前章（v1 首章只读映射或 v2 连续记录），复核后交付原文；
+      // 不加载资料内容，不改写任何记录。成功字段与旧 resume 相同。
+      const restored = await books.current(exec, projectDirArg);
+      if (!restored.ok) return toJson(failureFromBookCode(restored.code));
+      const chapter = restored.value.selected.chapter;
+      return toJson({
+        ok: true,
+        action: 'resume',
+        chapterTitle: chapter.title,
+        text: chapter.text,
+        revision: chapter.revision,
+        formalStateWritten: false,
+      });
     },
     presentCall: args => genericCard('首章试读进度', args),
   };
@@ -612,6 +650,7 @@ export function createTrialProgressTool(ctx: DshHostContext): TrialProgressToolR
 
   return {
     tool,
+    books,
     observer: {
       noteReviewPass: event => selection.noteReviewPass(event),
       noteReviewBlocked: (scope, draft) => selection.noteReviewBlocked(scope, draft),

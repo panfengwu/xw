@@ -34,6 +34,8 @@ import type {
   TrialQuestionSpec,
   TrialWorkspaceInfo,
 } from '../../application/trial-progress-contract.js';
+import { CONTINUITY_RECORD_VERSION, parseContinuityRecord } from './continuity-book.js';
+import type { ContinuityBookRecord } from './continuity-book.js';
 
 /* ------------------------------------------------------------------ */
 /* 局部结构声明                                                          */
@@ -116,9 +118,20 @@ const BOOK_SELECTED_KEYS = new Set<string>([
 /* 打开时逐条严格校验；异常即抛错视为损坏（错误文本不含任何记录内容）    */
 /* ------------------------------------------------------------------ */
 
-function parseBookRecord(value: unknown): TrialBookRecord {
+type StoredBookRecord = TrialBookRecord | ContinuityBookRecord;
+
+function parseBookRecord(value: unknown): StoredBookRecord {
   const corrupt = (): Error => trialError(TRIAL_ERROR_UNAVAILABLE, '记录损坏');
   if (!isPlainObject(value)) throw corrupt();
+  // F02：同一书位可以承载带连续信息的 v2 记录；旧 v1 记录仍按原严格结构只读解析。
+  // 旧包不认识 v2，会在打开存储域时按损坏拒绝（不回退成首章、不降级清除）。
+  if (value.recordVersion === CONTINUITY_RECORD_VERSION) {
+    try {
+      return parseContinuityRecord(value);
+    } catch {
+      throw corrupt();
+    }
+  }
   const recordKeys = Object.keys(value).sort();
   if (recordKeys.length !== BOOK_RECORD_KEYS.size || !recordKeys.every((key) => BOOK_RECORD_KEYS.has(key))) {
     throw corrupt();
@@ -254,7 +267,7 @@ export const createTrialProgressHost: CreateTrialProgressHost = (ports) => {
   };
 
   /** 写入前用同一套严格 parse 校验并复制，防止把坏记录或调用方可变对象写进领域。 */
-  const writeValidated = (row: TrialBookRecord): TrialBookRecord => {
+  const writeValidated = (row: TrialBookRecord): StoredBookRecord => {
     try {
       return parseBookRecord(row);
     } catch (error) {
