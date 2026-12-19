@@ -122,6 +122,12 @@ const EMPTY_PLACEHOLDER_ARGUMENT_TYPES: Readonly<Record<string, 'string' | 'arra
  * life 的七类共用一个对象声明。仅当某一类不适用的整组字段都是已证的中性默认值时，
  * 才把它们视为“全字段形状”的空模板并剥掉；部分跨类字段、非默认/含实义跨类值仍交
  * 领域校验拒绝。空的可选 quote 单独视为缺省，basis=fixed 的实引文要求不变。
+ *
+ * 跨类欠付占位必须“完整一致且无对象”：debtKind/role 只能成对取 promise/promisor
+ * （旧形状）或 debt/debtor（本轮真实复试第二种形状），且 counterparty 必须为空、
+ * status 必须为 open，其余中性字段也必须齐全。只改 debtKind 或只改 role 的错配、
+ * 含真实对象、非 open 状态或局部跨类块都不算空模板，仍交领域校验拒绝；不得把它们
+ * 改写成真实债务/承诺，也不凭空补造任何人物事实。
  */
 const ENTRY_LIFE_DECLARED_FIELDS = [
   'kind', 'text', 'basis', 'quote', 'heard', 'origin', 'sourceKnown', 'meaningKnown',
@@ -135,12 +141,32 @@ const ENTRY_LIFE_NEUTRAL_CROSS_FIELDS = {
   sourceKnown: false,
   meaningKnown: false,
   belief: 'unknown',
-  debtKind: 'promise',
-  role: 'promisor',
   counterparty: '',
   status: 'open',
 } as const;
-type EntryLifeNeutralCrossField = keyof typeof ENTRY_LIFE_NEUTRAL_CROSS_FIELDS;
+type EntryLifeNeutralCrossField = keyof typeof ENTRY_LIFE_NEUTRAL_CROSS_FIELDS | 'debtKind' | 'role';
+
+/**
+ * 非 obligation 类目里无对象的欠付占位方向：旧形状 promise/promisor，第二种真实复试
+ * 形状 debt/debtor。两项必须完整成对；单改一项、creditor/promisee 方向或非空对象
+ * 仍按原拒绝处理，不能当作中性占位。
+ */
+const ENTRY_LIFE_NEUTRAL_OBLIGATION_PAIRS = [
+  { debtKind: 'promise', role: 'promisor' },
+  { debtKind: 'debt', role: 'debtor' },
+] as const;
+
+function isNeutralLifeCrossField(
+  item: Record<string, unknown>,
+  field: EntryLifeNeutralCrossField,
+): boolean {
+  if (field === 'debtKind' || field === 'role') {
+    return Object.hasOwn(item, 'debtKind') && Object.hasOwn(item, 'role')
+      && ENTRY_LIFE_NEUTRAL_OBLIGATION_PAIRS.some(pair =>
+        item.debtKind === pair.debtKind && item.role === pair.role);
+  }
+  return Object.hasOwn(item, field) && Object.is(item[field], ENTRY_LIFE_NEUTRAL_CROSS_FIELDS[field]);
+}
 
 interface EntryLifeCompatSpec {
   readonly allowed: readonly string[];
@@ -336,7 +362,10 @@ function normalizeEntryActionArguments(
       continue;
     }
     if (!isEmptyPlaceholderArgument(key, value)) {
-      throw new ToolArgsError(`${action} 不接受非空的 ${key} 参数；该字段只属于其他动作，不能静默忽略`);
+      const peopleHint = key === 'people'
+        ? '；名单只由 propose 确认，后续动作不能带人改名单，未用时请省略或传精确 []'
+        : '';
+      throw new ToolArgsError(`${action} 不接受非空的 ${key} 参数；该字段只属于其他动作，不能静默忽略${peopleHint}`);
     }
   }
   return normalized;
@@ -353,8 +382,7 @@ function normalizeEntryLifeItem(value: unknown, personNumber: number, itemNumber
     ? ENTRY_LIFE_COMPAT[kind]
     : undefined;
   if (compat !== undefined) {
-    const neutralScaffold = compat.neutralCross.every(field =>
-      Object.hasOwn(item, field) && Object.is(item[field], ENTRY_LIFE_NEUTRAL_CROSS_FIELDS[field]));
+    const neutralScaffold = compat.neutralCross.every(field => isNeutralLifeCrossField(item, field));
     const quotePlaceholderOk = compat.allowed.includes('quote')
       || item.quote === undefined || item.quote === '';
     if (neutralScaffold && quotePlaceholderOk) {
@@ -1951,7 +1979,7 @@ export function createEntrySceneTool(
 
   const tool: DshToolDefinition = {
     name: ENTRY_SCENE_TOOL,
-    description: '普通写作的可选人物入场试演（首章起稿前或续章试读的下一章）。只有作者愿意另花一次试演费用时才用。propose：由主笔提交工作区一份作者选定 Markdown（sourcePath）或没有文件时的口头开场提案，分清已定/提议/传闻/未知，写清 owner、cutoff 与同一入场时点。Markdown 必须先取得作者对这份文件的只读许可（entry-scene-read），同意后才读取并逐字核对引文；随后作者另看一份逐人逐条展示原文/引文/关系方向的提案确认（entry-scene-brief），才能采用为本场资料。选读不等于采用、演员试演或保存。rehearse：作者已确认本场资料后，调用前宿主再次单独确认人数、最多两拍与额外调用上限；按人只投本人入场前生活，第一拍互不可见。respond：用第一拍明选 ref 与实际可见可听的片段进入第二拍；可用可选 changes 明确声明已成立的现场变化（谁改到哪里、此刻在做什么、谁真正注意到、变化后按人可达）：变化引用第一拍已选可见动作，不靠文本猜语义；未声明则沿用旧规则。每场至多两拍，不重抽。discard：丢弃本场临时提案/候选。全程不写盘、不登记、不采用；未登记首章走真正无前章路径，不造第零章、不伪造已选稿/稿件/审阅/卡片凭据、不建书位；主笔取舍后仍用原首章/续章试读交付。',
+    description: '普通写作的可选人物入场试演（首章起稿前或续章试读的下一章）。只有作者愿意另花一次试演费用时才用。propose：由主笔提交工作区一份作者选定 Markdown（sourcePath）或没有文件时的口头开场提案，分清已定/提议/传闻/未知，写清 owner、cutoff 与同一入场时点。Markdown 必须先取得作者对这份文件的只读许可（entry-scene-read），同意后才读取并逐字核对引文；随后作者另看一份逐人逐条展示原文/引文/关系方向的提案确认（entry-scene-brief），才能采用为本场资料。选读不等于采用、演员试演或保存。rehearse：作者已确认本场资料后，调用前宿主再次单独确认人数、最多两拍与额外调用上限；按人只投本人入场前生活，第一拍互不可见。respond：用第一拍明选 ref 与实际可见可听的片段进入第二拍；可用可选 changes 明确声明已成立的现场变化（谁改到哪里、此刻在做什么、谁真正注意到、变化后按人可达）：变化引用第一拍已选可见动作，不靠文本猜语义；未声明则沿用旧规则。每场至多两拍，不重抽。discard：丢弃本场临时提案/候选。全程不写盘、不登记、不采用；未登记首章走真正无前章路径，不造第零章、不伪造已选稿/稿件/审阅/卡片凭据、不建书位；主笔取舍后仍用原首章/续章试读交付。 四个动作共用一份参数声明：people 只属于 propose（必填 1–8 人）；rehearse、respond、discard 必须省略 people 或传精确 []，不得带人改名单；其余不适用字段也只能用精确空串/空数组占位。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1960,7 +1988,7 @@ export function createEntrySceneTool(
         action: {
           type: 'string',
           enum: [...ENTRY_SCENE_ACTIONS],
-          description: 'propose=提交并请作者确认本场开场提案；rehearse=经作者确认后派发第一拍；respond=明选并转送后派发第二拍；discard=丢弃本场临时状态。',
+          description: 'propose=提交并请作者确认本场开场提案（people 必填 1–8 人）；rehearse=经作者确认后派发第一拍（people 省略或传精确 []）；respond=明选并转送后派发第二拍（people 省略或传精确 []）；discard=丢弃本场临时状态（people 省略或传精确 []）；后三动作不得带人改名单。',
         },
         projectDir: PROJECT_DIR_PROPERTY,
         sourcePath: {
@@ -1975,8 +2003,8 @@ export function createEntrySceneTool(
         locked: { type: 'array', items: { type: 'string' }, description: 'propose：作者已定的不可改条件；不得由主笔或演员擅改。' },
         reserved: { type: 'array', items: { type: 'string' }, description: 'propose：作者保留给后面决定的事项；不投给演员。' },
         people: {
-          type: 'array', minItems: 1, maxItems: 8,
-          description: 'propose：本场人物（1–8 人）。每人只写自己的入场前生活；没有相关材料也可照旧独写，不强迫填表。',
+          type: 'array', maxItems: 8,
+          description: 'propose 必填：本场人物（1–8 人），people 只属于 propose；每人只写自己的入场前生活，没有相关材料也可照旧独写，不强迫填表。rehearse、respond、discard 必须省略 people 或传精确 []，不得带人改名单；此时出现任何人物（含原名单同名、空名、空 life）都会被拒绝。',
           items: {
             type: 'object', additionalProperties: false, required: ['name', 'life'],
             properties: {

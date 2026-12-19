@@ -38,7 +38,7 @@ test('作者习性：预设只按起草、同版回读与按需任务路由，�
 test('作者习性：随包 skills 由 core 注册，不再声明外部候选目录', async () => {
   const manifest = JSON.parse(await read('package.json'));
   // 0.2.42 增加绑定版首拍；作者习性提示不变。
-  assert.equal(manifest.version, '0.2.52');
+  assert.equal(manifest.version, '0.2.53');
   assert.ok(manifest.files.includes('skills'));
   const patch = await read('cordis.patch.yml');
   assert.ok(!patch.includes('customSkillDirs'), '不能用进程 cwd 相对的外部候选目录');
