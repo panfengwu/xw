@@ -19,6 +19,7 @@ import { STAGE_ACTOR_BOUNDARY } from '../../domain/actor-context.js';
 import { createActorTool } from './actor-tools.js';
 import { createTrialDeskTool } from './trial-desk.js';
 import { createTrialRevisionTool } from './trial-revision.js';
+import { createTrialProgressTool } from './trial-progress-tool.js';
 import { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { StageSpeechEvidence } from '../../application/stage-speech.js';
 import {
@@ -60,6 +61,12 @@ export interface WritingPluginConfig {
   /** Opt in to the protected fragment workspace and preview-only assembly. */
   readonly segmentedWriting?: boolean;
   readonly openingTrial?: boolean;
+  /**
+   * 普通写作开关：仅与 openingTrial 同为 true 且非 stageTrialOnly 时，额外注册
+   * `writing_trial_progress`（remember/resume/forget），仅未登记首章，不采用不登记。
+   * 默认关闭；不是工具参数，也不改任何预置。
+   */
+  readonly trialProgress?: boolean;
   /** 仅写作预设：为已完整读取的章节附一条同版定位材料，不改变宿主 read 的原始结果。 */
   readonly chapterReadNotes?: boolean;
   /**
@@ -176,6 +183,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   const characterStage = stageTrialOnly || config.characterStage === true;
   const openingTrial = stageTrialOnly || config.openingTrial === true;
   const segmentedWriting = stageTrialOnly || config.segmentedWriting === true;
+  // A1a：普通写作试读进度（仅未登记首章，remember/resume/forget）。stage 试读不开放。
+  const trialProgress = openingTrial && !stageTrialOnly && config.trialProgress === true;
   registerBundledSkills(ctx);
   if (config.chapterReadNotes === true) installChapterReadNotes(ctx);
   const omitted = new Set([
@@ -198,9 +207,12 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   const stageActionEvidence = stageTrialOnly
     ? new StageActionEvidence({ nextId: () => randomUUID().replace(/-/gu, '') })
     : undefined;
+  // 进度工具先建：把真实成功审核/交付观察器交给旧入口，再把工具并入同一注册流程。
+  const trialProgressRuntime = trialProgress ? createTrialProgressTool(ctx) : undefined;
   const readOnly = { characterProfiles, plotlineLedger };
   const definitions = createWritingToolDefinitions(
     ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence, previewBasis, stageActionEvidence,
+    trialProgressRuntime?.observer,
   );
   // F1：世界沙盘是显式选择的能力；默认关闭时不注册工具、不写任何沙盘文件。
   if (worldSandbox) definitions.push(createWorldToolDefinition(ctx));
@@ -208,6 +220,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   if (trialDesk) definitions.push(createTrialDeskTool(ctx));
   // 并行12：三开关时才新增唯一旧章试改预检工具；仍走 omitTools 与原有注册/释放流程。
   if (trialRevision) definitions.push(createTrialRevisionTool(ctx));
+  // A1a：普通写作额外注册唯一试读进度工具；仍走 omitTools 与原有注册/释放流程。
+  if (trialProgressRuntime !== undefined) definitions.push(trialProgressRuntime.tool);
   // F3–F8：独立演员同样默认关闭。开着才建预设、注册工具；预设本身按需才注册。
   if (characterStage) {
     const actorPreset = config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET;
@@ -251,6 +265,9 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
     } else {
       ctx.tools.register(definition);
     }
+  }
+  if (trialProgressRuntime !== undefined && typeof ctx.effect === 'function') {
+    ctx.effect(() => () => trialProgressRuntime.dispose(), 'writing-core: trial progress runtime');
   }
   if (probeChain) installProbeChain(ctx, probeRuntime);
   if (formalCard) installFormalCard(ctx, probeRuntime);

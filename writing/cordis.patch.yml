@@ -88,4 +88,5 @@
               formalCard: true
               segmentedWriting: true
               openingTrial: true
+              trialProgress: true
               chapterReadNotes: true

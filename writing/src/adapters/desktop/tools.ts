@@ -87,6 +87,7 @@ import { DshAuthorAuthority } from './author.js';
 import { OPENING_TRIAL_TOOL, openingPreviewMeta } from './opening-trial.js';
 import { stageTrialMeta } from './stage-trial.js';
 import type { StageTrialRuntime } from './stage-trial.js';
+import type { OpeningProgressObserver } from '../../application/trial-progress.js';
 import type {
   DshAgent,
   DshContentBlock,
@@ -1682,7 +1683,8 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
   openingTrials?: OpeningTrials, hasOpeningPanel = false,
   readOnly?: { readonly characterProfiles?: boolean; readonly plotlineLedger?: boolean },
   stageTrialOnly = false, stageTrialRuntime?: StageTrialRuntime, hasStageTrialPanel = false,
-  stageSpeechEvidence?: StageSpeechEvidence, previewBasis = false, stageActionEvidence?: StageActionEvidence): DshToolDefinition[] {
+  stageSpeechEvidence?: StageSpeechEvidence, previewBasis = false, stageActionEvidence?: StageActionEvidence,
+  openingTrialObserver?: OpeningProgressObserver): DshToolDefinition[] {
   // 只在插件入口显式传入 formalCard 且非探针/非 stage 时开启；旧调用与其他模式默认关。
   const basisHintEnabled = previewBasis && probeRuntime?.enabled === true;
   const segmentReads = new SegmentReadGrants(randomUUID);
@@ -1767,10 +1769,36 @@ export function createWritingToolDefinitions(ctx: DshHostContext, probeRuntime?:
           return { severity, quote: requiredString(item, 'quote'), note: requiredString(item, 'note') };
         });
         const reviewed = openingTrials.review(scope, draftId, revision, { verdict, summary: requiredString(parsed, 'summary'), findings }, expectedText);
+        if (!('ok' in reviewed) && verdict === 'blocked') {
+          openingTrialObserver?.noteReviewBlocked(scope, draftId);
+        }
+        if (!('ok' in reviewed) && verdict === 'pass') {
+          openingTrialObserver?.noteReviewPass({
+            kind: 'review',
+            verdict: 'pass',
+            callId: exec.callId,
+            sessionId: runtime.agent.session.id,
+            scope: { key: scope.key, projectDir: scope.projectDir, projectIdentity: scope.projectIdentity },
+            draftId,
+            revision,
+          });
+        }
         return toJson('ok' in reviewed ? reviewed : { ok: true, action, verdict, ...reviewed });
       }
       if (action === 'preview') {
         const draft = openingTrials.preview(scope, draftId, revision, expectedText);
+        if (!('ok' in draft)) {
+          openingTrialObserver?.notePreview({
+            kind: 'preview',
+            callId: exec.callId,
+            sessionId: runtime.agent.session.id,
+            scope: { key: scope.key, projectDir: scope.projectDir, projectIdentity: scope.projectIdentity },
+            draftId,
+            revision,
+            chapterTitle: draft.chapterTitle,
+            text: draft.text,
+          });
+        }
         return toJson('ok' in draft ? draft : { ok: true, action, ...draft });
       }
       const title = requiredString(parsed, 'projectTitle');
