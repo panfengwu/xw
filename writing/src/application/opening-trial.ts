@@ -108,6 +108,12 @@ export class OpeningTrials {
     return this.view(entry);
   }
 
+  /** 只读判断：本会话当前是否已有暂存首章；不暴露正文，也不改稿。 */
+  hasDraft(scope: OpeningScope): boolean {
+    this.expire();
+    return this.entries.has(scope.key);
+  }
+
   private current(scope: OpeningScope, draftId: string, revision: string, expectedText?: string): Entry | OpeningFailure {
     this.expire();
     const entry = this.entries.get(scope.key);

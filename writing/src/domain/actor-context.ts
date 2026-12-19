@@ -14,6 +14,12 @@ import { ACTOR_CUT_NOTE } from './actor-cut.js';
 import type { StageHandoffHeard } from './stage-handoff.js';
 import type { StageTrialActorSpeechMaterial } from './stage-speech.js';
 import type { TrialActionsProjection } from './trial-actions.js';
+import type {
+  EntryActorFact,
+  EntryActorLife,
+  EntryActorObligation,
+  EntryActorSaying,
+} from './entry-scene.js';
 
 /** 记忆渠道；与人物所知记录的 acquisition 同名。 */
 export type ActorMemoryChannel = 'witnessed' | 'heard' | 'told' | 'guessed' | 'misbelieved' | 'unknown';
@@ -155,6 +161,13 @@ export interface ActorPriorActions {
   readonly saw: readonly ActorPriorActionSaw[];
 }
 
+/** 本人已经注意到的现场变化：只留变化的人与起止位置；不含依据、别人的注意情况或作者说明。 */
+export interface ActorNoticedChange {
+  readonly actor: string;
+  readonly from: string;
+  readonly to: string;
+}
+
 /** 发给一位演员的完整材料包。 */
 export interface ActorPacket {
   readonly version: 1;
@@ -173,9 +186,21 @@ export interface ActorPacket {
       readonly note: string;
       readonly items: readonly string[];
     };
+    /**
+     * 仅新入场路线且本人确实注意到变化时出现：本人注意到的变化（actor 从 from 到 to）。
+     * 只含 actor/from/to；没有注意到变化的人，其材料包里不出现此字段。
+     */
+    readonly noticedChanges?: readonly ActorNoticedChange[];
+    /**
+     * 仅新入场路线且上层给出时出现：本人此刻能听见的人（姓名）。
+     * 空数组表示此刻听不见任何人；未给出则整个字段不出现。
+     */
+    readonly audible?: readonly string[];
   };
   readonly memories: readonly ActorMemoryFact[];
   readonly relationships: readonly ActorRelationFact[];
+  /** 仅新入场路线：本人入场前生活（同一入场时点）；旧路径不出现。 */
+  readonly entryLife?: EntryActorLife;
   /** 指定旧任务里本人确实听见的旧闻；只给本人，不混入现场 perceived。 */
   readonly priorHeard?: readonly ActorPriorHeard[];
   /** 指定旧任务里本人明确说过的原话；只给说者，不等于事实或当前信念。 */
@@ -234,6 +259,24 @@ export interface ActorPacketInput {
   readonly perceptions?: readonly ActorPerception[];
   /** 只含本人、且已用于当前有效拍转送的外显言行；由应用层按拍次顺序追加。 */
   readonly ownOutward?: readonly ActorOwnOutward[];
+  /** 仅新入场路线：上层按人给出的本人入场前生活；旧路径省略。 */
+  readonly entryLife?: EntryActorLife;
+  /**
+   * 仅新入场路线变化后：本人此刻正在做什么（由上层按变化后的处境给出）。
+   * null 或空串 = 此刻没有可报的 doing，清空 situation.doing（即使 entryLife.doing 有内容）；
+   * 未给 = 沿用 entryLife.doing 中非 unknown 的条目。旧无 entry 路径忽略此字段。
+   */
+  readonly currentDoing?: string | null;
+  /**
+   * 仅新入场路线变化后：本人已经注意到的变化。只复制 actor/from/to；空数组时整个字段不出现。
+   * 旧无 entry 路径不出现。
+   */
+  readonly noticedChanges?: readonly ActorNoticedChange[];
+  /**
+   * 仅新入场路线变化后：本人此刻能听见的人（姓名，按上层给定顺序）。
+   * 给了就出现（含空数组：此刻听不见任何人）；未给时不出现。旧无 entry 路径不出现。
+   */
+  readonly audible?: readonly string[];
 }
 
 const MEMORY_CHANNELS: readonly ActorMemoryChannel[] = ['witnessed', 'heard', 'told', 'guessed', 'misbelieved', 'unknown'];
@@ -441,6 +484,254 @@ function readPriorActions(input: ActorPacketInput): ActorPriorActions | undefine
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* 新入场路线：本人入场前生活的白名单拷贝（只读输入，逐项复制）          */
+/* ------------------------------------------------------------------ */
+
+const ENTRY_TEXT_MAX = 4000;
+const ENTRY_ASOF_MAX = 200;
+const ENTRY_NOTE_MAX = 4000;
+const ENTRY_ITEMS_MAX = 64;
+const ENTRY_DOING_MAX = 600;
+
+function entryRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 原文值不 trim、不折叠；只要求非空（trim 后）且有界。 */
+function entryText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length === 0 || value.length > ENTRY_TEXT_MAX || value.trim().length === 0) return undefined;
+  return value;
+}
+
+function entryBasis(value: unknown): EntryActorFact['basis'] | undefined {
+  return value === 'fixed' || value === 'proposal' || value === 'rumor' || value === 'unknown' ? value : undefined;
+}
+
+/** 只复制 text 与 basis；quote/owner/来源等额外键一律不进入材料包。 */
+function copyEntryFacts(raw: unknown): EntryActorFact[] | undefined {
+  if (!Array.isArray(raw) || raw.length > ENTRY_ITEMS_MAX) return undefined;
+  const items: EntryActorFact[] = [];
+  for (const item of raw) {
+    if (!entryRecord(item)) return undefined;
+    const text = entryText(item.text);
+    const basis = entryBasis(item.basis);
+    if (text === undefined || basis === undefined) return undefined;
+    items.push({ text, basis });
+  }
+  return items;
+}
+
+/** 只复制 saying 的出声/来源/知情/信念字段；quote 与出处原文绝不出现。 */
+function copyEntrySayings(raw: unknown): EntryActorSaying[] | undefined {
+  if (!Array.isArray(raw) || raw.length > ENTRY_ITEMS_MAX) return undefined;
+  const items: EntryActorSaying[] = [];
+  for (const item of raw) {
+    if (!entryRecord(item)) return undefined;
+    const text = entryText(item.text);
+    const basis = entryBasis(item.basis);
+    const heard = item.heard === 'whole' || item.heard === 'half' ? item.heard : undefined;
+    const origin = item.origin === 'in-world' || item.origin === 'real-world' || item.origin === 'unknown'
+      ? item.origin : undefined;
+    const belief = item.belief === undefined
+      ? 'unknown' as const
+      : (item.belief === 'believes' || item.belief === 'doubts' || item.belief === 'rejects' || item.belief === 'unknown'
+        ? item.belief : undefined);
+    if (text === undefined || basis === undefined || heard === undefined || origin === undefined
+      || belief === undefined) return undefined;
+    if (typeof item.sourceKnown !== 'boolean' || typeof item.meaningKnown !== 'boolean') return undefined;
+    // 半听不得认源：不接受“只听了半句却自称知道出处”的说法。
+    if (heard === 'half' && item.sourceKnown !== false) return undefined;
+    items.push({
+      text, basis, heard, origin,
+      sourceKnown: item.sourceKnown,
+      meaningKnown: item.meaningKnown,
+      belief,
+    });
+  }
+  return items;
+}
+
+/** 只复制 obligation 的方向与状态字段；kind/role 方向对不上整份不采信。 */
+function copyEntryObligations(raw: unknown): EntryActorObligation[] | undefined {
+  if (!Array.isArray(raw) || raw.length > ENTRY_ITEMS_MAX) return undefined;
+  const items: EntryActorObligation[] = [];
+  for (const item of raw) {
+    if (!entryRecord(item)) return undefined;
+    const text = entryText(item.text);
+    const basis = entryBasis(item.basis);
+    const debtKind = item.debtKind === 'debt' || item.debtKind === 'promise' ? item.debtKind : undefined;
+    const role = item.role === 'debtor' || item.role === 'creditor' || item.role === 'promisor' || item.role === 'promisee'
+      ? item.role : undefined;
+    const status = item.status === 'open' || item.status === 'done' || item.status === 'claimed'
+      ? item.status : undefined;
+    const counterparty = entryText(item.counterparty);
+    if (text === undefined || basis === undefined || debtKind === undefined || role === undefined
+      || status === undefined || counterparty === undefined) return undefined;
+    if (debtKind === 'debt' && role !== 'debtor' && role !== 'creditor') return undefined;
+    if (debtKind === 'promise' && role !== 'promisor' && role !== 'promisee') return undefined;
+    items.push({ text, basis, debtKind, role, counterparty, status });
+  }
+  return items;
+}
+
+function copyEntryUnknowns(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length > ENTRY_ITEMS_MAX) return undefined;
+  const items: string[] = [];
+  for (const item of raw) {
+    const text = entryText(item);
+    if (text === undefined) return undefined;
+    items.push(text);
+  }
+  return items;
+}
+
+/**
+ * 把上层给的本人入场前生活按白名单逐项复制成新对象/新数组。
+ * 只认 EntryActorLife 的九个字段；quote/owner/来源路径/locked/reserved/作者点评等额外键一律不进包。
+ * 形状不合（缺字段、越界、半听自称认源、欠付方向对不上等）时整份不采信，绝不“半投”。
+ */
+function copyEntryLife(value: unknown): EntryActorLife | undefined {
+  try {
+    if (!entryRecord(value)) return undefined;
+    const asOf = value.asOf;
+    if (typeof asOf !== 'string' || asOf.length === 0 || asOf.length > ENTRY_ASOF_MAX || asOf.trim().length === 0) {
+      return undefined;
+    }
+    const note = value.note;
+    if (typeof note !== 'string' || note.length === 0 || note.length > ENTRY_NOTE_MAX || note.trim().length === 0) {
+      return undefined;
+    }
+    const history = copyEntryFacts(value.history);
+    const feelings = copyEntryFacts(value.feelings);
+    const plans = copyEntryFacts(value.plans);
+    const doing = copyEntryFacts(value.doing);
+    const sayings = copyEntrySayings(value.sayings);
+    const obligations = copyEntryObligations(value.obligations);
+    const unknowns = copyEntryUnknowns(value.unknowns);
+    if (history === undefined || feelings === undefined || plans === undefined || doing === undefined
+      || sayings === undefined || obligations === undefined || unknowns === undefined) return undefined;
+    return { asOf, history, feelings, plans, doing, sayings, obligations, unknowns, note };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 不拆代理对地截到 max 个 JS 单元，超出加省略号；只用于入场 doing 拼接后的 600 上限。 */
+function clampEntryDoing(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let out = '';
+  for (const ch of text) {
+    if (out.length + ch.length > max - 1) break;
+    out += ch;
+  }
+  return `${out}…`;
+}
+
+/* ------------------------------------------------------------------ */
+/* 新入场路线：变化后的现状字段（只读输入，按白名单逐项复制）             */
+/* ------------------------------------------------------------------ */
+
+const ENTRY_CHANGE_NAME_MAX = 80;
+const ENTRY_CHANGE_PLACE_MAX = 200;
+const ENTRY_CHANGE_CONTROL = /[\p{Cc}\u2028\u2029]/u;
+
+/** 变化涉及的人名：与 entry 人物名同口径（非空、无首尾空白、无控制字符、有界），保留原值。 */
+function entryChangeName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length === 0 || value.length > ENTRY_CHANGE_NAME_MAX) return undefined;
+  if (value.trim().length === 0 || value.trim() !== value) return undefined;
+  if (ENTRY_CHANGE_CONTROL.test(value)) return undefined;
+  return value;
+}
+
+/** 变化的起止位置：非空（trim 后）有界的字符串，保留原值；不要求必须是已知人名。 */
+function entryChangePlace(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length === 0 || value.length > ENTRY_CHANGE_PLACE_MAX) return undefined;
+  if (value.trim().length === 0) return undefined;
+  return value;
+}
+
+/**
+ * 白名单复制「本人注意到的变化」：只认 actor/from/to 三个字段，额外键（依据、别人是否看见、作者说明等）一律剥掉。
+ * 逐项复制成新对象/新数组；坏行跳过；一项都没有时返回 undefined（该字段不出现）。
+ */
+function copyNoticedChanges(raw: unknown): ActorNoticedChange[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: ActorNoticedChange[] = [];
+  for (const item of raw) {
+    if (!entryRecord(item)) continue;
+    const actor = entryChangeName(item.actor);
+    const from = entryChangePlace(item.from);
+    const to = entryChangePlace(item.to);
+    if (actor === undefined || from === undefined || to === undefined) continue;
+    items.push({ actor, from, to });
+  }
+  return items.length === 0 ? undefined : items;
+}
+
+/**
+ * 白名单复制「本人此刻能听见的人」：只留合法姓名，逐项复制成新数组。
+ * 给了空数组就返回空数组（此刻听不见任何人，和“未给出”不同）；未给出返回 undefined。
+ */
+function copyAudibleNames(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: string[] = [];
+  for (const item of raw) {
+    const name = entryChangeName(item);
+    if (name !== undefined) items.push(name);
+  }
+  return items;
+}
+
+/**
+ * entry 默认 doing：只把 basis !== 'unknown' 的条目原文用「；」连接并 clamp。
+ * fixed/proposal 保留；unknown 只留在 entryLife.doing 里（带 basis），不得冒充此刻在做。
+ */
+function activeEntryDoing(items: readonly EntryActorFact[]): string | undefined {
+  const active = items.filter(item => item.basis !== 'unknown');
+  if (active.length === 0) return undefined;
+  return clampEntryDoing(active.map(item => item.text).join('；'), ENTRY_DOING_MAX);
+}
+
+/**
+ * 读取变化后的 currentDoing：
+ * - undefined = 未给，沿用 entryLife 的默认 doing；
+ * - null 或空/纯空白串 = 此刻没有可报 doing（清空）；
+ * - 非空字符串 = clamp 到 600 单元后作为 situation.doing。
+ * 属性读取异常或非法类型按未给处理，不影响旧材料。
+ */
+function readCurrentDoing(input: ActorPacketInput): string | null | undefined {
+  try {
+    const raw = (input as { readonly currentDoing?: unknown }).currentDoing;
+    if (raw === undefined) return undefined;
+    if (raw === null) return null;
+    if (typeof raw !== 'string') return undefined;
+    if (raw.trim().length === 0) return null;
+    return clampEntryDoing(raw, ENTRY_DOING_MAX);
+  } catch {
+    return undefined;
+  }
+}
+
+function readNoticedChanges(input: ActorPacketInput): ActorNoticedChange[] | undefined {
+  try {
+    return copyNoticedChanges((input as { readonly noticedChanges?: unknown }).noticedChanges);
+  } catch {
+    return undefined;
+  }
+}
+
+function readAudible(input: ActorPacketInput): string[] | undefined {
+  try {
+    return copyAudibleNames((input as { readonly audible?: unknown }).audible);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 装配一位演员的材料包。
  * @param input 本人所知、本人关系、本场本人感知与现场事实。
@@ -448,6 +739,13 @@ function readPriorActions(input: ActorPacketInput): ActorPriorActions | undefine
  */
 export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
   const drops: ActorMaterialDrop[] = [];
+  // 仅新入场路线会传入 entryLife；旧路径没有该键，整份省略，旧输出逐字段不变。
+  let entryLife: EntryActorLife | undefined;
+  try {
+    entryLife = copyEntryLife((input as { readonly entryLife?: unknown }).entryLife);
+  } catch {
+    entryLife = undefined;
+  }
   const memories: ActorMemoryFact[] = [];
   for (const item of input.knowledge ?? []) {
     if (item.withheld !== undefined) {
@@ -583,6 +881,23 @@ export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
     });
   }
 
+  // 新入场路线：doing 默认只取本人 entryLife.doing 中 basis !== 'unknown' 的原文用「；」连接，最长 600 单元；
+  // fixed/proposal 保留，unknown 只留在 entryLife.doing 里。变化后的 currentDoing 优先（null/空串=此刻无 doing）。
+  // 旧无 entry 路径仍然只认 input.doing，逐字段不变。
+  let doing: string | undefined;
+  let noticedChanges: ActorNoticedChange[] | undefined;
+  let audible: string[] | undefined;
+  if (entryLife === undefined) {
+    doing = input.doing;
+  } else {
+    const current = readCurrentDoing(input);
+    doing = current === undefined
+      ? activeEntryDoing(entryLife.doing)
+      : (current === null ? undefined : current);
+    noticedChanges = readNoticedChanges(input);
+    audible = readAudible(input);
+  }
+
   return {
     packet: {
       version: 1,
@@ -590,11 +905,14 @@ export function buildActorPacket(input: ActorPacketInput): ActorPacketResult {
       situation: {
         location: input.location,
         present: [...input.present],
-        ...(input.doing === undefined ? {} : { doing: input.doing }),
+        ...(doing === undefined ? {} : { doing }),
         ...(atCut.length === 0 ? {} : { atCut: { note: ACTOR_CUT_NOTE, items: atCut } }),
+        ...(noticedChanges === undefined ? {} : { noticedChanges }),
+        ...(audible === undefined ? {} : { audible }),
       },
       memories,
       relationships,
+      ...(entryLife === undefined ? {} : { entryLife }),
       ...(priorHeard.length === 0 ? {} : { priorHeard }),
       ...(priorSaid.length === 0 ? {} : { priorSaid }),
       ...(priorScene === undefined ? {} : { priorScene }),

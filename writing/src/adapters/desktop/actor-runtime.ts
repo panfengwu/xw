@@ -11,6 +11,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import type {
+  ActorHostStartEvent,
   ActorModelSelection,
   ActorRuntimeEvidence,
   ActorRuntimeOutcome,
@@ -200,108 +201,114 @@ export function createNativeActorRuntime(options: NativeActorRuntimeOptions): Ac
 
   async function run(request: Parameters<ActorRuntimePort['run']>[0]): Promise<ActorRuntimeOutcome> {
     const startedAt = new Date().toISOString();
-    const preflightResult = await preflight();
-    if (!preflightResult.ok) {
-      return { status: 'failed', code: preflightResult.code, message: preflightResult.message };
-    }
-    const services = servicesOf(ctx);
-    if (services.subagents === undefined) return { status: 'failed', code: 'actor_subagents_unavailable', message: '没有子会话能力' };
-    const controller = new AbortController();
-    const timeoutMs = Math.max(1000, options.timeoutMs ?? 90_000);
-    let timedOut = false;
-    const onOuterAbort = (): void => controller.abort(request.signal.reason);
-    if (request.signal.aborted) onOuterAbort();
-    else request.signal.addEventListener('abort', onOuterAbort, { once: true });
-    const timer = setTimeout(() => { timedOut = true; controller.abort(new Error('actor timeout')); }, timeoutMs);
-    const childId = randomUUID();
-    const prompt = request.prompt;
-    let binding: ActorBindingHandle | undefined;
-    let activation: Awaited<ReturnType<DshSubagentsService['startActivation']>> | undefined;
-    let evidence: ActorRuntimeEvidence | undefined;
-    const modelSelection = model ?? await (async () => {
+    // 宿主启动事实只增不清：not-started(1) → start-attempted(2) → started(3)。
+    // 回调异常只影响回调本身，绝不改变本次结果，也不把异常文本交给演员/作者。
+    let hostStartStage = 0;
+    const emitHostStart = (event: ActorHostStartEvent): void => {
+      const next = event === 'not-started' ? 1 : event === 'start-attempted' ? 2 : 3;
+      if (next <= hostStartStage) return;
+      hostStartStage = next;
       try {
-        return await resolveModel(controller.signal);
-      } catch (error) {
-        controller.abort(error);
-        return undefined;
+        request.onHostStart?.(event);
+      } catch {
+        // 只记录启动事实；事件回调异常不外泄。
       }
-    })();
+    };
     try {
-      if (request.signal.aborted) return { status: 'cancelled', code: 'actor_cancelled', message: '场景已撤换或关闭' };
-      if (timedOut) return { status: 'timeout', code: 'actor_timeout', message: '演员没有在时限内交回候选' };
-      if (modelSelection === undefined) {
-        return { status: 'failed', code: 'actor_model_unselected', message: '没有可用的本次模型选择；未发出请求' };
+      const preflightResult = await preflight();
+      if (!preflightResult.ok) {
+        return { status: 'failed', code: preflightResult.code, message: preflightResult.message };
       }
-      binding = bindActor({
-        childId,
-        parentId: agent.session.id,
-        actor: request.actor,
-        prompt,
-        systemPrompt: expectedSystemPrompt,
-      });
-      const cwd = services.workingDirectory?.get(agent.session) ?? agent.session.header?.cwd;
-      const activationPromise = services.subagents.startActivation({
-        provider: 'spawn',
-        childId,
-        label: `人物演员·${request.actor}`,
-        parent: agent,
-        ...(cwd === undefined ? {} : { cwd }),
-        agentPreset: actorPreset,
-        agentOptions: {
-          provider: modelSelection.provider,
-          model: modelSelection.model,
-          ...(modelSelection.reasoningEffort === undefined ? {} : { reasoningEffort: modelSelection.reasoningEffort }),
-        },
-        outputSchema,
-        prompt: [{ type: 'text', text: prompt }],
-        signal: controller.signal,
-        delivery: 'caller',
-      });
-      // 超时/取消可能先于 startActivation 返回；晚到的句柄也要释放。
-      activationPromise.then(handle => {
-        if (controller.signal.aborted && activation === undefined) {
-          void handle.dispose().catch(() => undefined);
+      const services = servicesOf(ctx);
+      if (services.subagents === undefined) return { status: 'failed', code: 'actor_subagents_unavailable', message: '没有子会话能力' };
+      const controller = new AbortController();
+      const timeoutMs = Math.max(1000, options.timeoutMs ?? 90_000);
+      let timedOut = false;
+      const onOuterAbort = (): void => controller.abort(request.signal.reason);
+      if (request.signal.aborted) onOuterAbort();
+      else request.signal.addEventListener('abort', onOuterAbort, { once: true });
+      const timer = setTimeout(() => { timedOut = true; controller.abort(new Error('actor timeout')); }, timeoutMs);
+      const childId = randomUUID();
+      const prompt = request.prompt;
+      let binding: ActorBindingHandle | undefined;
+      let activation: Awaited<ReturnType<DshSubagentsService['startActivation']>> | undefined;
+      let evidence: ActorRuntimeEvidence | undefined;
+      const modelSelection = model ?? await (async () => {
+        try {
+          // 配置解析的等待也受本次取消/时限约束：宿主不响应 signal 时不能卡住整个 run。
+          return await raceSignal(resolveModel(controller.signal), controller.signal);
+        } catch (error) {
+          controller.abort(error);
+          return undefined;
         }
-      }, () => undefined);
-      activation = await raceSignal(activationPromise, controller.signal);
-      const result = await raceSignal(activation.result, controller.signal);
-      const endedAt = new Date().toISOString();
-      const summary = binding.summary();
-      evidence = {
-        actor: request.actor,
-        provider: preflightResult.provider,
-        childSessionId: activation.childId,
-        model: modelSelection,
-        isolation: 'declared-fresh',
-        requestVerified: binding.observed(),
-        toolNames: summary.toolNames,
-        finalMessage: prompt,
-        promptSha256: sha256(prompt),
-        strippedContexts: summary.strippedContexts,
-        ...(summary.finalMaterialSha256 === undefined ? {} : { finalMaterialSha256: summary.finalMaterialSha256 }),
-        ...(summary.failure === undefined ? {} : { rejectionReason: summary.failure }),
-        startedAt,
-        endedAt,
-      };
-      if (!binding.observed()) {
-        return { status: 'failed', code: 'actor_isolation_unverified', message: '子会话守卫没有核对到这份请求；不声称演员已经演出', evidence };
-      }
-      if (result.stopReason !== 'completed') {
-        return { status: 'failed', code: `actor_stopped_${result.stopReason}`, message: `人物子会话未正常完成（${result.stopReason}）`, evidence };
-      }
-      if (result.structured === undefined) {
-        return { status: 'failed', code: 'actor_output_missing', message: '人物没有交回结构化候选', evidence };
-      }
-      return { status: 'candidate', structured: result.structured, evidence };
-    } catch (error) {
-      if (request.signal.aborted) return { status: 'cancelled', code: 'actor_cancelled', message: '场景已撤换或关闭' };
-      if (timedOut) return { status: 'timeout', code: 'actor_timeout', message: '演员没有在时限内交回候选' };
-      if (evidence === undefined && binding !== undefined && modelSelection !== undefined) {
+      })();
+      try {
+        if (request.signal.aborted) return { status: 'cancelled', code: 'actor_cancelled', message: '场景已撤换或关闭' };
+        if (timedOut) return { status: 'timeout', code: 'actor_timeout', message: '演员没有在时限内交回候选' };
+        if (modelSelection === undefined) {
+          return { status: 'failed', code: 'actor_model_unselected', message: '没有可用的本次模型选择；未发出请求' };
+        }
+        // 异步配置解析完成之后、真正启动宿主之前的最后复核：只有明确 true 才继续。
+        // 复核本身可能挂起（例如排队核活），同样受本次取消/时限约束。
+        const canStart = request.canStart;
+        if (typeof canStart === 'function') {
+          let allowed = false;
+          try {
+            allowed = (await raceSignal(Promise.resolve().then(() => canStart()), controller.signal)) === true;
+          } catch {
+            allowed = false;
+          }
+          if (request.signal.aborted) return { status: 'cancelled', code: 'actor_cancelled', message: '场景已撤换或关闭' };
+          if (timedOut) return { status: 'timeout', code: 'actor_timeout', message: '演员没有在时限内交回候选' };
+          if (!allowed) {
+            return { status: 'failed', code: 'actor_start_blocked', message: '启动前复核未通过；未发出请求' };
+          }
+        }
+        if (request.signal.aborted) return { status: 'cancelled', code: 'actor_cancelled', message: '场景已撤换或关闭' };
+        if (timedOut) return { status: 'timeout', code: 'actor_timeout', message: '演员没有在时限内交回候选' };
+        binding = bindActor({
+          childId,
+          parentId: agent.session.id,
+          actor: request.actor,
+          prompt,
+          systemPrompt: expectedSystemPrompt,
+        });
+        const cwd = services.workingDirectory?.get(agent.session) ?? agent.session.header?.cwd;
+        // 从这里起才是向宿主发出的启动尝试：先同步记录 start-attempted，再调用 startActivation。
+        emitHostStart('start-attempted');
+        const activationPromise = services.subagents.startActivation({
+          provider: 'spawn',
+          childId,
+          label: `人物演员·${request.actor}`,
+          parent: agent,
+          ...(cwd === undefined ? {} : { cwd }),
+          agentPreset: actorPreset,
+          agentOptions: {
+            provider: modelSelection.provider,
+            model: modelSelection.model,
+            ...(modelSelection.reasoningEffort === undefined ? {} : { reasoningEffort: modelSelection.reasoningEffort }),
+          },
+          outputSchema,
+          prompt: [{ type: 'text', text: prompt }],
+          signal: controller.signal,
+          delivery: 'caller',
+        });
+        // 超时/取消可能先于 startActivation 返回；晚到的句柄也要释放。
+        // started 只在 activation promise 真正 resolve 时补发：真实启动的计数必须保真。
+        activationPromise.then(handle => {
+          emitHostStart('started');
+          if (controller.signal.aborted && activation === undefined) {
+            void handle.dispose().catch(() => undefined);
+          }
+        }, () => undefined);
+        activation = await raceSignal(activationPromise, controller.signal);
+        const result = await raceSignal(activation.result, controller.signal);
+        const endedAt = new Date().toISOString();
         const summary = binding.summary();
         evidence = {
           actor: request.actor,
           provider: preflightResult.provider,
-          ...(activation === undefined ? {} : { childSessionId: activation.childId }),
+          childSessionId: activation.childId,
           model: modelSelection,
           isolation: 'declared-fresh',
           requestVerified: binding.observed(),
@@ -312,21 +319,56 @@ export function createNativeActorRuntime(options: NativeActorRuntimeOptions): Ac
           ...(summary.finalMaterialSha256 === undefined ? {} : { finalMaterialSha256: summary.finalMaterialSha256 }),
           ...(summary.failure === undefined ? {} : { rejectionReason: summary.failure }),
           startedAt,
-          endedAt: new Date().toISOString(),
+          endedAt,
         };
-      }
-      return { status: 'failed', code: 'actor_runtime_failed', message: errorMessage(error), ...(evidence === undefined ? {} : { evidence }) };
-    } finally {
-      clearTimeout(timer);
-      request.signal.removeEventListener('abort', onOuterAbort);
-      binding?.close();
-      if (activation !== undefined) {
-        try {
-          await activation.dispose();
-        } catch {
-          // 清理失败不再改变本次结果；宿主会回收会话作用域。
+        if (!binding.observed()) {
+          return { status: 'failed', code: 'actor_isolation_unverified', message: '子会话守卫没有核对到这份请求；不声称演员已经演出', evidence };
+        }
+        if (result.stopReason !== 'completed') {
+          return { status: 'failed', code: `actor_stopped_${result.stopReason}`, message: `人物子会话未正常完成（${result.stopReason}）`, evidence };
+        }
+        if (result.structured === undefined) {
+          return { status: 'failed', code: 'actor_output_missing', message: '人物没有交回结构化候选', evidence };
+        }
+        return { status: 'candidate', structured: result.structured, evidence };
+      } catch (error) {
+        if (request.signal.aborted) return { status: 'cancelled', code: 'actor_cancelled', message: '场景已撤换或关闭' };
+        if (timedOut) return { status: 'timeout', code: 'actor_timeout', message: '演员没有在时限内交回候选' };
+        if (evidence === undefined && binding !== undefined && modelSelection !== undefined) {
+          const summary = binding.summary();
+          evidence = {
+            actor: request.actor,
+            provider: preflightResult.provider,
+            ...(activation === undefined ? {} : { childSessionId: activation.childId }),
+            model: modelSelection,
+            isolation: 'declared-fresh',
+            requestVerified: binding.observed(),
+            toolNames: summary.toolNames,
+            finalMessage: prompt,
+            promptSha256: sha256(prompt),
+            strippedContexts: summary.strippedContexts,
+            ...(summary.finalMaterialSha256 === undefined ? {} : { finalMaterialSha256: summary.finalMaterialSha256 }),
+            ...(summary.failure === undefined ? {} : { rejectionReason: summary.failure }),
+            startedAt,
+            endedAt: new Date().toISOString(),
+          };
+        }
+        return { status: 'failed', code: 'actor_runtime_failed', message: errorMessage(error), ...(evidence === undefined ? {} : { evidence }) };
+      } finally {
+        clearTimeout(timer);
+        request.signal.removeEventListener('abort', onOuterAbort);
+        binding?.close();
+        if (activation !== undefined) {
+          try {
+            await activation.dispose();
+          } catch {
+            // 清理失败不再改变本次结果；宿主会回收会话作用域。
+          }
         }
       }
+    } finally {
+      // 任何未走到 start-attempted 的返回/抛出路径都补发 not-started；已发过则不重复。
+      if (hostStartStage < 2) emitHostStart('not-started');
     }
   }
 

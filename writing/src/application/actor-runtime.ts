@@ -65,6 +65,14 @@ export type ActorRuntimeOutcome =
     readonly evidence?: ActorRuntimeEvidence;
   };
 
+/**
+ * 宿主启动事实事件（只增不清）：
+ * - not-started：本次未走向启动（预检/配置失败、取消、超时或启动前复核未放行）；
+ * - start-attempted：即将同步调用 startActivation，宿主是否真的启动还未知；
+ * - started：activation promise 已 resolve，宿主启动得到确认。
+ */
+export type ActorHostStartEvent = 'not-started' | 'start-attempted' | 'started';
+
 /** 演员运行时端口。 */
 export interface ActorRuntimePort {
   /**
@@ -83,5 +91,12 @@ export interface ActorRuntimePort {
     readonly prompt: string;
     readonly signal: AbortSignal;
     readonly timeoutMs: number;
+    /**
+     * 真正启动宿主之前的最后一次复核（在异步模型配置解析完成之后、startActivation 之前 await）。
+     * 只有明确返回 true 才会启动；false/抛错/取消/超时都绝不启动。
+     */
+    readonly canStart?: () => Promise<boolean>;
+    /** 宿主启动事实事件；事件只增不清，回调抛错不影响本次运行结果。 */
+    readonly onHostStart?: (event: ActorHostStartEvent) => void;
   }): Promise<ActorRuntimeOutcome>;
 }

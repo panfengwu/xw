@@ -219,6 +219,19 @@ export interface ContinuityToolOptions {
   readonly actorRuntimeFactory?: (agent: DshAgent) => ActorRuntimePort | Promise<ActorRuntimePort>;
   readonly actorPreset?: string;
   readonly actorTimeoutMs?: number;
+  /**
+   * F03 entry-scene bridge: consulted only for `freeze(retain)` when there is no
+   * F02 beat on this candidate group. `undefined` means "no live entry-scene
+   * rehearsal" and falls back to the old stale answer; a `Result` is adopted
+   * (and every fragment is still slice-checked against the normalized draft).
+   */
+  readonly externalCarry?: (
+    exec: DshToolRunContext,
+    projectDir: string | undefined,
+    book: CurrentBook,
+    text: string,
+    refs: readonly string[],
+  ) => Promise<Result<readonly Carry[]> | undefined>;
 }
 
 export interface ContinuityToolRuntime {
@@ -1244,20 +1257,39 @@ export function createContinuityTool(
       const normalized = normalizeDraftText(text);
       if (!normalized.ok) return failure(TRIAL_ERROR_INVALID, '草稿正文为空，不能冻结版本');
       const beat = state.beat;
-      if (beat === null || beat.phase !== 'responded') {
-        return failure(TRIAL_ERROR_STALE, 'retain 只能引用本场第二拍可保留的真实 ref；请先完成本场试演');
+      if (beat !== null) {
+        // Old F02 trial path: unchanged.
+        if (beat.phase !== 'responded') {
+          return failure(TRIAL_ERROR_STALE, 'retain 只能引用本场第二拍可保留的真实 ref；请先完成本场试演');
+        }
+        if (retain.some(ref => !beat.retainable.includes(ref))) {
+          return failure(TRIAL_ERROR_STALE, 'retain 含有不是本场可保留的 ref；未冻结候选');
+        }
+        let result: Result<readonly Carry[]>;
+        try {
+          result = beat.session.carryFor(normalized.text, retain);
+        } catch {
+          return failure(TRIAL_ERROR_UNAVAILABLE, '无法核对本场可保留片段；未冻结候选');
+        }
+        if (!result.ok) return lineFailure('freeze', result.code);
+        carry = result.value.map(item => ({ ...item }));
+      } else {
+        // New entry-scene path: only a live, already-responded entry rehearsal
+        // may supply carry. Anything else (including undefined) keeps old stale.
+        let external: Result<readonly Carry[]> | undefined;
+        if (options.externalCarry !== undefined) {
+          try {
+            external = await options.externalCarry(exec, state.projectDir, structuredClone(state.current), normalized.text, retain);
+          } catch {
+            return failure(TRIAL_ERROR_UNAVAILABLE, '无法核对本场可保留片段；未冻结候选');
+          }
+        }
+        if (external === undefined) {
+          return failure(TRIAL_ERROR_STALE, 'retain 只能引用本场第二拍可保留的真实 ref；请先完成本场试演');
+        }
+        if (!external.ok) return lineFailure('freeze', external.code);
+        carry = external.value.map(item => ({ ...item }));
       }
-      if (retain.some(ref => !beat.retainable.includes(ref))) {
-        return failure(TRIAL_ERROR_STALE, 'retain 含有不是本场可保留的 ref；未冻结候选');
-      }
-      let result: Result<readonly Carry[]>;
-      try {
-        result = beat.session.carryFor(normalized.text, retain);
-      } catch {
-        return failure(TRIAL_ERROR_UNAVAILABLE, '无法核对本场可保留片段；未冻结候选');
-      }
-      if (!result.ok) return lineFailure('freeze', result.code);
-      carry = result.value.map(item => ({ ...item }));
       for (const item of carry) {
         if (item.offset < 0 || item.offset + item.fragment.length > normalized.text.length
           || normalized.text.slice(item.offset, item.offset + item.fragment.length) !== item.fragment) {

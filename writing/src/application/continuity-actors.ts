@@ -25,16 +25,24 @@ import type {
 import type { ActorRuntimePort } from './actor-runtime.js';
 import type {
   BeatAccess,
+  BeatBook,
+  BeatDispatchFacts,
   BeatSession,
   BoundScene,
   Carry,
   CurrentBook,
+  EntryAftermath,
+  EntryChangeInput,
+  EntryOpeningBook,
   Forward,
+  MutableBeatDispatchFacts,
   OpenBeat,
   Rehearsal,
   VisibleRow,
 } from './continuity-contract.js';
-import { dispatchBeat } from './series-beat.js';
+import type { EntryActorLife } from '../domain/entry-scene.js';
+import { entryReservedTextConflict, normalizeForReserved } from '../domain/entry-scene.js';
+import { dispatchBeat, validateEntryProjection } from './series-beat.js';
 
 /** 与旧 nextRequests 同一组保护上限；人员有限、最多两拍。 */
 const MAX_PEOPLE = 8;
@@ -52,6 +60,8 @@ const MAX_CARRY_TEXT = 4000;
 /** 与下一章资料读取侧（B）的上一章 carry 上限对齐：C 先拒绝，避免冻结出下一章读不动的保留。 */
 const MAX_CARRY_ITEMS = 64;
 const MAX_TIMEOUT_MS = 600_000;
+/** changes.doing 的输入上限（与入口工具 parseChanges 同口径；actor-context 再 clamp 到 600）。 */
+const MAX_CHANGE_DOING = 4000;
 
 const CARRY_KINDS: readonly Carry['kind'][] = ['said', 'did', 'heard', 'half_heard', 'saw'];
 const FORWARD_KEYS = ['ref', 'to', 'channel', 'fragment', 'recognized'] as const;
@@ -181,9 +191,28 @@ function readReach(raw: unknown, people: readonly string[]): Result<readonly Sta
   return { ok: true, value: rows };
 }
 
+/** 递归按键排序的稳定 JSON（数组顺序保留）；只用于把 entry 投影的每一个值都纳入签名。 */
+function canonicalEntryJson(value: unknown): string {
+  const seen = new WeakSet<object>();
+  const walk = (input: unknown): unknown => {
+    if (Array.isArray(input)) return input.map(walk);
+    if (typeof input === 'object' && input !== null) {
+      if (seen.has(input)) return '[circular]';
+      seen.add(input);
+      const record = input as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(record).sort()) out[key] = walk(record[key]);
+      return out;
+    }
+    return input;
+  };
+  return JSON.stringify(walk(value)) ?? '';
+}
+
 /**
  * 场景签名：版线、截止、地点、人序、可达上限、逐人 Life 与其余材料。
  * 只为发现「同一次授权内输入被换」；字段规范化后比较，reach/lives 与顺序无关。
+ * 新入场路线的 scene.entry（按人入场前生活、同一 asOf、reach）整体纳入，任何一处漂移都判 stale。
  */
 function sceneSignature(scene: BoundScene): string {
   const exchange = scene.request.exchange;
@@ -201,14 +230,39 @@ function sceneSignature(scene: BoundScene): string {
   } catch {
     rest = '';
   }
+  let entrySig = '';
+  try {
+    entrySig = scene.entry === undefined ? '\u0000none' : canonicalEntryJson(scene.entry);
+  } catch {
+    entrySig = '\u0000unserializable';
+  }
   return [
     editionSignature(exchange.edition), String(exchange.through), exchange.place, exchange.people.join('\u0008'),
     reach, lives, String(exchange.candidates.length), String(exchange.chosen.length),
-    String(exchange.deliveries.length), rest,
+    String(exchange.deliveries.length), rest, entrySig,
   ].join('\u0009');
 }
 
-function bookSignature(book: CurrentBook): string {
+/**
+ * 真正的无前章 book：恰好两个键、opening 标记准确、carry 为空数组。
+ * 任何多键/少键/非空 carry/伪标记都不算，交给普通 CurrentBook 旧校验去拒绝。
+ */
+function isOpeningBook(raw: unknown): raw is EntryOpeningBook {
+  if (!isRecord(raw)) return false;
+  const keys = Object.keys(raw);
+  if (keys.length !== 2 || !keys.includes('opening') || !keys.includes('carry')) return false;
+  if (raw['opening'] !== 'entry-no-chapter') return false;
+  const carry = raw['carry'];
+  return Array.isArray(carry) && carry.length === 0;
+}
+
+/** 首章无前章 book 的专属签名；不调 selectedSignature，也不与任何 CurrentBook 签名同形。 */
+const OPENING_BOOK_SIGNATURE = '\u0000entry-no-chapter\u0000';
+
+function bookSignature(raw: unknown): string {
+  if (isOpeningBook(raw)) return OPENING_BOOK_SIGNATURE;
+  const book = raw as CurrentBook;
+  if (!isRecord(book)) throw new Error('bad book');
   const selected = selectedSignature(book.selected);
   if (selected === undefined) throw new Error('bad selected');
   const pin = book.pin === null ? '\u0001' : `${book.pin.world}\u0002${book.pin.anchors}`;
@@ -257,9 +311,11 @@ interface RecordedRequest {
 
 interface Prepared {
   readonly access: BeatAccess;
-  readonly book: CurrentBook;
+  readonly book: BeatBook;
   readonly scene: BoundScene;
-  readonly selected: Selected;
+  /** 仅普通 CurrentBook：选定章；opening（无前章）时为 undefined。 */
+  readonly selected: Selected | undefined;
+  readonly opening: boolean;
   readonly edition: Edition;
   readonly through: number;
   readonly place: string;
@@ -268,6 +324,7 @@ interface Prepared {
   readonly reachByDirection: ReadonlyMap<string, StageReach>;
   readonly exchange0: Exchange;
   readonly lives: readonly Life[];
+  readonly entryLives: ReadonlyMap<string, EntryActorLife> | undefined;
   readonly timeoutMs: number;
   readonly bookSig: string;
   readonly sceneSig: string;
@@ -304,51 +361,59 @@ function prepare(access: BeatAccess): Result<Prepared> {
   }
   if (!isRecord(bookRaw) || !isRecord(sceneRaw)) return fail('invalid');
 
-  const selected = readSelected(bookRaw['selected']);
-  if (selected === undefined) return fail('invalid');
-  const edition = selected.chapter.edition;
-
-  const rawPin = bookRaw['pin'];
-  let pin: CurrentBook['pin'];
-  if (rawPin === null) {
-    pin = null;
-  } else if (isRecord(rawPin) && isKey(rawPin['world'], MAX_EDITION) && isKey(rawPin['anchors'], MAX_EDITION)) {
-    pin = { world: rawPin['world'], anchors: rawPin['anchors'] };
-  } else {
-    return fail('invalid');
-  }
-
-  const rawCarry = bookRaw['carry'];
-  if (!Array.isArray(rawCarry)) return fail('invalid');
-  if (rawCarry.length > MAX_CARRY) return fail('limit');
+  // R1-5：首章入场试演可以真正无前章 —— book 只有 { opening:'entry-no-chapter', carry:[] }。
+  // 普通 CurrentBook 的旧校验（selected/pin/carry）一字不放宽；opening 的 edition 从 exchange 取。
+  const openingBook = Object.hasOwn(bookRaw, 'opening');
+  let selected: Selected | undefined;
+  let edition: Edition | undefined;
+  let pin: CurrentBook['pin'] = null;
   const carry: Carry[] = [];
-  for (const item of rawCarry as unknown[]) {
-    if (!isRecord(item)) return fail('invalid');
-    const holder = item['holder'];
-    const kind = item['kind'];
-    const fragment = item['fragment'];
-    const offset = item['offset'];
-    const recognizedFrom = item['recognizedFrom'];
-    if (!isKey(holder, MAX_PERSON)) return fail('invalid');
-    if (typeof kind !== 'string' || !CARRY_KINDS.includes(kind as Carry['kind'])) return fail('invalid');
-    if (!isFree(fragment, MAX_CARRY_TEXT)) return fail('invalid');
-    if (!isSafeInt(offset)) return fail('invalid');
-    if (recognizedFrom !== undefined && (typeof recognizedFrom !== 'string' || !isKey(recognizedFrom, MAX_PERSON))) {
+  if (openingBook) {
+    if (!isOpeningBook(bookRaw)) return fail('invalid');
+  } else {
+    selected = readSelected(bookRaw['selected']);
+    if (selected === undefined) return fail('invalid');
+    edition = selected.chapter.edition;
+
+    const rawPin = bookRaw['pin'];
+    if (rawPin === null) {
+      pin = null;
+    } else if (isRecord(rawPin) && isKey(rawPin['world'], MAX_EDITION) && isKey(rawPin['anchors'], MAX_EDITION)) {
+      pin = { world: rawPin['world'], anchors: rawPin['anchors'] };
+    } else {
       return fail('invalid');
     }
-    if (recognizedFrom !== undefined && (recognizedFrom === holder || (kind !== 'heard' && kind !== 'saw'))) {
-      return fail('invalid');
+
+    const rawCarry = bookRaw['carry'];
+    if (!Array.isArray(rawCarry)) return fail('invalid');
+    if (rawCarry.length > MAX_CARRY) return fail('limit');
+    for (const item of rawCarry as unknown[]) {
+      if (!isRecord(item)) return fail('invalid');
+      const holder = item['holder'];
+      const kind = item['kind'];
+      const fragment = item['fragment'];
+      const offset = item['offset'];
+      const recognizedFrom = item['recognizedFrom'];
+      if (!isKey(holder, MAX_PERSON)) return fail('invalid');
+      if (typeof kind !== 'string' || !CARRY_KINDS.includes(kind as Carry['kind'])) return fail('invalid');
+      if (!isFree(fragment, MAX_CARRY_TEXT)) return fail('invalid');
+      if (!isSafeInt(offset)) return fail('invalid');
+      if (recognizedFrom !== undefined && (typeof recognizedFrom !== 'string' || !isKey(recognizedFrom, MAX_PERSON))) {
+        return fail('invalid');
+      }
+      if (recognizedFrom !== undefined && (recognizedFrom === holder || (kind !== 'heard' && kind !== 'saw'))) {
+        return fail('invalid');
+      }
+      if (fragment.length > MAX_FRAGMENT) return fail('limit');
+      // 有锚的上一章片段必须真的在本次选定正文的 offset 上；否则是版/稿漂移。
+      if (offset + fragment.length > selected.chapter.text.length) return fail('scope');
+      if (selected.chapter.text.slice(offset, offset + fragment.length) !== fragment) return fail('scope');
+      carry.push({
+        holder, kind: kind as Carry['kind'], fragment, offset,
+        ...(recognizedFrom === undefined ? {} : { recognizedFrom }),
+      });
     }
-    if (fragment.length > MAX_FRAGMENT) return fail('limit');
-    // 有锚的上一章片段必须真的在本次选定正文的 offset 上；否则是版/稿漂移。
-    if (offset + fragment.length > selected.chapter.text.length) return fail('scope');
-    if (selected.chapter.text.slice(offset, offset + fragment.length) !== fragment) return fail('scope');
-    carry.push({
-      holder, kind: kind as Carry['kind'], fragment, offset,
-      ...(recognizedFrom === undefined ? {} : { recognizedFrom }),
-    });
   }
-  const book: CurrentBook = { selected, pin, carry };
 
   const request = sceneRaw['request'];
   if (!isRecord(request)) return fail('invalid');
@@ -367,9 +432,15 @@ function prepare(access: BeatAccess): Result<Prepared> {
   const exchangeEdition = readEdition(exchange['edition']);
   if (atlasEdition === undefined || pastEdition === undefined || authorEdition === undefined
     || exchangeEdition === undefined) return fail('invalid');
+  // opening 没有 selected 可依：edition 取 exchange.edition，但仍要求四份 edition 完全相同。
+  if (openingBook) edition = exchangeEdition;
+  if (edition === undefined) return fail('invalid');
   for (const other of [atlasEdition, pastEdition, authorEdition, exchangeEdition]) {
     if (!sameEdition(other, edition)) return fail('scope');
   }
+  const book: BeatBook = openingBook
+    ? { opening: 'entry-no-chapter', carry: [] }
+    : { selected: selected as Selected, pin, carry };
 
   const pastThrough = past['through'];
   const exchangeThrough = exchange['through'];
@@ -396,6 +467,15 @@ function prepare(access: BeatAccess): Result<Prepared> {
   const reach = reachRead.value;
   const reachByDirection = new Map<string, StageReach>();
   for (const row of reach) reachByDirection.set(directionKey(row.from, row.to), row);
+
+  // 新入场路线：scene.entry 可选；有则做最小形状/一致性校验，其内容同时进入 sceneSignature 防漂移。
+  // 旧无 entry 的场景保持原路径，一个字段也不多要。
+  const rawEntry: unknown = sceneRaw['entry'];
+  let entryLives: ReadonlyMap<string, EntryActorLife> | undefined;
+  if (rawEntry !== undefined) {
+    entryLives = validateEntryProjection(rawEntry, people, reachByDirection);
+    if (entryLives === undefined) return fail('invalid');
+  }
 
   // 第一拍必须从干净场景起：旧候选/选择/投递不能冒充本拍事实。
   if (!Array.isArray(exchange['candidates']) || !Array.isArray(exchange['chosen'])
@@ -455,6 +535,7 @@ function prepare(access: BeatAccess): Result<Prepared> {
       book,
       scene,
       selected,
+      opening: openingBook,
       edition,
       through: pastThrough,
       place,
@@ -463,6 +544,7 @@ function prepare(access: BeatAccess): Result<Prepared> {
       reachByDirection,
       exchange0,
       lives,
+      entryLives,
       timeoutMs: timeoutRaw,
       bookSig,
       sceneSig,
@@ -607,6 +689,335 @@ function planNext(
   return { ok: true, value: { selected, deliveries: planned } };
 }
 
+/* ------------------------------------------------------------------ */
+/* R1-3 明确场面变化：校验 changes 并构造第二拍 EntryAftermath           */
+/* ------------------------------------------------------------------ */
+
+type DoingChange =
+  | { readonly explicit: false }
+  | { readonly explicit: true; readonly text: string | null };
+
+interface NormalizedChange {
+  readonly ref: string;
+  readonly actor: string;
+  readonly location: string;
+  /** 本次 changes 是否显式给出 location（显式给同地也要做保留冲突检查）。 */
+  readonly locationGiven: boolean;
+  readonly doing: DoingChange;
+  readonly noticedBy: readonly string[];
+  readonly reach?: readonly StageReach[];
+}
+
+/**
+ * 校验 next 的 changes（仅 entry 路线）：返回归一后的变化或安全错误码（invalid/blocked/conflict）。
+ * - ref 必须已选且是第一拍真实候选；actor 必须与该候选一致；候选必须是 act 或带非空 actionText 的 speak；
+ * - 同一 actor 至多一条；location 合法（同 place 口径）；doing 为 string|null（trim 空白按 null）；
+ * - noticedBy 省略 = 无人（仅 actor 自己知道自己的变化）；给了就必须人人都在同次 deliveries 里
+ *   saw 过该 ref，并且收到的是完整动作（act=text；带动作 speak=actionText）且已认源（recognizedFrom=actor）；
+ *   R2：漏认源/只看见片段/只听见的都不算“注意到”，fail-closed 拒绝；
+ * - reach 复用 readReach 的严格行校验；覆盖语义在 buildEntryAftermath 里应用。
+ */
+function readChanges(
+  raw: unknown,
+  selected: readonly string[],
+  first: ReadonlyMap<string, BeatCandidate>,
+  deliveries: readonly PlannedDelivery[],
+  people: readonly string[],
+  place: string,
+): Result<readonly NormalizedChange[]> {
+  if (!Array.isArray(raw)) return fail('invalid');
+  if (raw.length > MAX_PEOPLE) return fail('invalid');
+  const selectedSet = new Set(selected);
+  const personSet = new Set(people);
+  const allowed = ['ref', 'actor', 'location', 'doing', 'noticedBy', 'reach'];
+  const seenActors = new Set<string>();
+  const changes: NormalizedChange[] = [];
+  for (const itemRaw of raw as unknown[]) {
+    if (!isRecord(itemRaw)) return fail('invalid');
+    for (const key of Object.keys(itemRaw)) if (!allowed.includes(key)) return fail('invalid');
+
+    const ref = itemRaw['ref'];
+    const actor = itemRaw['actor'];
+    if (typeof ref !== 'string' || !isKey(ref, MAX_REF)) return fail('invalid');
+    if (typeof actor !== 'string' || !isKey(actor, MAX_PERSON)) return fail('invalid');
+    if (!personSet.has(actor)) return fail('invalid');
+    if (!selectedSet.has(ref)) return fail('blocked');
+    const candidate = first.get(ref);
+    if (candidate === undefined) return fail('blocked');
+    if (candidate.actor !== actor) return fail('blocked');
+    if (seenActors.has(actor)) return fail('conflict');
+    // 只有明确的动作候选（act），或同刻带非空外显动作的 speak 才能改变处境；propose/silent/纯说不行。
+    const action = candidate.outcome === 'act'
+      ? candidate.text
+      : (candidate.outcome === 'speak' ? candidate.actionText : undefined);
+    if (action === undefined || action.length === 0) return fail('blocked');
+
+    let location = place;
+    let locationGiven = false;
+    if (itemRaw['location'] !== undefined) {
+      if (!isKey(itemRaw['location'], MAX_PLACE)) return fail('invalid');
+      location = itemRaw['location'];
+      locationGiven = true;
+    }
+
+    let doing: DoingChange = { explicit: false };
+    if (Object.hasOwn(itemRaw, 'doing') && itemRaw['doing'] !== undefined) {
+      const value = itemRaw['doing'];
+      if (value === null) {
+        doing = { explicit: true, text: null };
+      } else if (typeof value === 'string') {
+        if (value.length > MAX_CHANGE_DOING) return fail('invalid');
+        if (value.trim().length === 0) doing = { explicit: true, text: null };
+        else if (!isFree(value, MAX_CHANGE_DOING)) return fail('invalid');
+        else doing = { explicit: true, text: value };
+      } else {
+        return fail('invalid');
+      }
+    }
+
+    // 该 ref 本次实际收到 saw 转送的接收者（按 deliveries 输入顺序、去重）。
+    const sawRecipients: string[] = [];
+    // R2：只有“看全 + 认出”的 saw 接收者，才可能被显式 noticedBy 通知。
+    const noticedEligible = new Set<string>();
+    for (const delivery of deliveries) {
+      if (delivery.ref !== ref || delivery.channel !== 'saw') continue;
+      if (!sawRecipients.includes(delivery.to)) sawRecipients.push(delivery.to);
+      if (delivery.fragment === action && delivery.recognizedFrom === actor) noticedEligible.add(delivery.to);
+    }
+    let noticedBy: readonly string[];
+    if (itemRaw['noticedBy'] === undefined) {
+      // R2-1：省略 noticedBy 不再自动通知任何 saw 接收者；仅 actor 自己记自己的变化。
+      noticedBy = [];
+    } else {
+      const rawNoticed = itemRaw['noticedBy'];
+      if (!Array.isArray(rawNoticed) || rawNoticed.length > people.length) return fail('invalid');
+      const picked: string[] = [];
+      const seen = new Set<string>();
+      for (const name of rawNoticed as unknown[]) {
+        if (typeof name !== 'string' || !isKey(name, MAX_PERSON)) return fail('invalid');
+        if (!personSet.has(name) || name === actor) return fail('invalid');
+        if (seen.has(name)) return fail('invalid');
+        seen.add(name);
+        picked.push(name);
+      }
+      for (const name of picked) if (!sawRecipients.includes(name)) return fail('blocked');
+      for (const name of picked) if (!noticedEligible.has(name)) return fail('blocked');
+      noticedBy = picked;
+    }
+
+    let reach: readonly StageReach[] | undefined;
+    if (itemRaw['reach'] !== undefined) {
+      const reachRead = readReach(itemRaw['reach'], people);
+      if (!reachRead.ok) return fail('invalid');
+      reach = reachRead.value;
+    }
+
+    seenActors.add(actor);
+    changes.push({ ref, actor, location, locationGiven, doing, noticedBy, ...(reach === undefined ? {} : { reach }) });
+  }
+  return { ok: true, value: changes };
+}
+
+/** 某位收件人在本拍可用的保留文本依据（已归一）：本人已选外显 text/actionText + 投给本人的 delivery 片段。 */
+function reservedBasisFor(
+  person: string,
+  first: ReadonlyMap<string, BeatCandidate>,
+  selected: readonly string[],
+  deliveries: readonly PlannedDelivery[],
+): string[] {
+  const basis: string[] = [];
+  for (const ref of selected) {
+    const candidate = first.get(ref);
+    if (candidate === undefined || candidate.actor !== person) continue;
+    if (candidate.outcome !== 'speak' && candidate.outcome !== 'act') continue;
+    basis.push(candidate.text);
+    if (candidate.actionText !== undefined) basis.push(candidate.actionText);
+  }
+  for (const delivery of deliveries) {
+    if (delivery.to === person) basis.push(delivery.fragment);
+  }
+  return basis.map(item => normalizeForReserved(item));
+}
+
+/**
+ * R2-3 / R3-2：第二拍 changes 的显式 doing/location 与作者 reserved 直接冲突时拒绝整条 next。
+ * - 口径完全复用首拍 `entryReservedConflict` 的归一/相等/≥4 码点包含规则；
+ * - doing 省略或 null/空白 不检查；location 仅显式给出时检查（含与 place 同文）；
+ * - 变更者本人的合法依据只取自己在第一拍已选候选的 text/actionText，以及本次 deliveries
+ *   实际投给本人的已核 fragment；冲突文本已被依据文本涵盖则不算新增泄露；
+ * - R3-2：显式 location 命中 reserved 且列了 noticedBy 时，被列的每位收件人也要各自有独立明确依据
+ *   （同一口径，按收件人本人算：本人本拍已选外显 text/actionText + 本次明确投给本人的 delivery.fragment）。
+ *   变更者本人的依据不自动借给观察者，仅被列入 noticedBy 不算依据；任一无依据者即拒绝整条 next；
+ * - 不用中文关键词，也不拿别人的外显/未转送内容当依据；location 被拒也连 from/to 一起阻断。
+ */
+function reservedChangeConflict(
+  changes: readonly NormalizedChange[],
+  first: ReadonlyMap<string, BeatCandidate>,
+  selected: readonly string[],
+  deliveries: readonly PlannedDelivery[],
+  reserved: readonly string[],
+): boolean {
+  if (!Array.isArray(reserved) || reserved.length === 0) return false;
+  const usable = reserved.filter((item): item is string => typeof item === 'string');
+  if (usable.length === 0) return false;
+  for (const change of changes) {
+    const probes: string[] = [];
+    if (change.locationGiven) probes.push(change.location);
+    if (change.doing.explicit && change.doing.text !== null) probes.push(change.doing.text);
+    if (probes.length === 0) continue;
+
+    // R2 规则原样：变更者本人的已选外显与投给本人的 delivery 片段可涵盖冲突文本。
+    const ownBasis = reservedBasisFor(change.actor, first, selected, deliveries);
+
+    for (const probe of probes) {
+      if (!entryReservedTextConflict(probe, usable)) continue;
+      const normalizedProbe = normalizeForReserved(probe);
+      if (normalizedProbe.length === 0) continue;
+      if (ownBasis.some(item => item.includes(normalizedProbe))) continue;
+      return true;
+    }
+
+    // R3-2：显式 location 命中 reserved 且通知了 noticedBy 时，逐收件人核各自的独立明确依据。
+    // 只看该收件人本人已选外显（text/actionText）与本次明确投给本人的 delivery.fragment；
+    // 变更者本人的依据不外借，仅被列入 noticedBy 不构成依据。任一人缺依据即拒绝整条 next。
+    if (!change.locationGiven || change.noticedBy.length === 0) continue;
+    if (!entryReservedTextConflict(change.location, usable)) continue;
+    const normalizedLocation = normalizeForReserved(change.location);
+    if (normalizedLocation.length === 0) continue;
+    for (const observer of change.noticedBy) {
+      if (observer === change.actor) continue;
+      const observerBasis = reservedBasisFor(observer, first, selected, deliveries);
+      if (!observerBasis.some(item => item.includes(normalizedLocation))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 由已校验的 changes 构造第二拍处境（纯函数）：
+ * - locations：初始全员 place，按 changes 更新；
+ * - present：默认=变化前 reach 的 sight 结果；变化 actor 按新位置 + 变化后 reach 重算本人所见；
+ *   noticedBy 者按 actor 新位置与变化后 sight 增删 actor；未注意者保持原 present（不补全）；
+ * - currentDoing：仅被 change 的 actor（显式 doing 优先；省略且位置变→null；省略且位置未变→沿用非 unknown doing）；
+ * - noticed：actor 自己 + noticedBy 者各记 {actor, from: 原位置, to: 新位置}；未注意者空；
+ * - audible：变化后 reach 下该人**有根据认识其名**且能听见的人（people 顺序）。
+ *   R2-1：物理 hearing 只是候选；名字只给变化前 sight 看见过、变化后 present、
+ *   显式 noticed，或本次已核 recognizedFrom 来源的人。未识别者不因 partial 听声冒名；
+ *   已认的门外之人照旧保留；
+ * - baseReach=变化前 reach；reach=overlay 后的变化后 reach（未列方向沿用原值，新方向追加，people 顺序）。
+ */
+function buildEntryAftermath(
+  changes: readonly NormalizedChange[],
+  people: readonly string[],
+  place: string,
+  baseReach: readonly StageReach[],
+  baseReachByDirection: ReadonlyMap<string, StageReach>,
+  entryLives: ReadonlyMap<string, EntryActorLife>,
+  deliveries: readonly PlannedDelivery[],
+): EntryAftermath {
+  const locations: Record<string, string> = {};
+  for (const person of people) locations[person] = place;
+  for (const change of changes) locations[change.actor] = change.location;
+
+  // 变化后 reach：baseReach 逐行被 changes.reach 里同方向的合法行覆盖；新方向追加。
+  const afterByDirection = new Map<string, StageReach>();
+  for (const row of baseReach) afterByDirection.set(directionKey(row.from, row.to), { ...row });
+  for (const change of changes) {
+    for (const row of change.reach ?? []) {
+      afterByDirection.set(directionKey(row.from, row.to), { ...row });
+    }
+  }
+  const reach: StageReach[] = [];
+  for (const from of people) {
+    for (const to of people) {
+      if (from === to) continue;
+      const row = afterByDirection.get(directionKey(from, to));
+      if (row !== undefined) reach.push({ ...row });
+    }
+  }
+
+  const present: Record<string, string[]> = {};
+  const noticed: Record<string, { actor: string; from: string; to: string }[]> = {};
+  for (const person of people) {
+    noticed[person] = [];
+    present[person] = people.filter(other => other !== person
+      && baseReachByDirection.get(directionKey(other, person))?.sight === true);
+  }
+
+  for (const change of changes) {
+    const row = { actor: change.actor, from: place, to: change.location };
+    // actor 自己：知道自己的变化；所见按新位置 + 变化后 reach 重算。
+    noticed[change.actor] = [...(noticed[change.actor] ?? []), row];
+    present[change.actor] = people.filter(other => other !== change.actor
+      && locations[other] === change.location
+      && afterByDirection.get(directionKey(other, change.actor))?.sight === true);
+    // noticedBy 者：按 actor 新位置与变化后 sight 增删 actor；未注意者不动。
+    for (const observer of change.noticedBy) {
+      if (observer === change.actor) continue;
+      noticed[observer] = [...(noticed[observer] ?? []), row];
+      const visible = locations[observer] === change.location
+        && afterByDirection.get(directionKey(change.actor, observer))?.sight === true;
+      const others = (present[observer] ?? []).filter(name => name !== change.actor);
+      present[observer] = visible ? [...others, change.actor] : others;
+    }
+  }
+  // present 统一按 people 顺序（并去重）。
+  for (const person of people) {
+    const keep = new Set(present[person] ?? []);
+    present[person] = people.filter(name => keep.has(name));
+  }
+
+  const currentDoing: Record<string, string | null> = {};
+  for (const change of changes) {
+    if (change.doing.explicit) {
+      currentDoing[change.actor] = change.doing.text;
+    } else if (change.location !== place) {
+      currentDoing[change.actor] = null;
+    } else {
+      // 位置未改、显式 doing 省略：沿用该人 entryLife 的当前 doing（只取 basis !== 'unknown'）。
+      const life = entryLives.get(change.actor);
+      const active = life === undefined
+        ? []
+        : life.doing.filter(item => item.basis !== 'unknown' && item.text.length > 0);
+      currentDoing[change.actor] = active.length === 0 ? null : active.map(item => item.text).join('；');
+    }
+  }
+
+  // 本次已核认源的转送：接收者由此知道来源的姓名（heard 认源 / saw 认出）。
+  // 只在“给本人的已核转送”里取：d.to=接收者，recognizedFrom=来源本人。
+  const recognizedSources = new Set<string>();
+  for (const delivery of deliveries) {
+    if (delivery.recognizedFrom === undefined) continue;
+    recognizedSources.add(directionKey(delivery.to, delivery.recognizedFrom));
+  }
+
+  const audible: Record<string, string[]> = {};
+  for (const person of people) {
+    const known = (other: string): boolean =>
+      // 变化前已看见（baseReach 的 other→person sight）
+      baseReachByDirection.get(directionKey(other, person))?.sight === true
+      // 变化后现在就在本人眼前（present 已按变化后处境算过）
+      || (present[person] ?? []).includes(other)
+      // 显式注意到其变化（只有注意到的人才会有该行）
+      || (noticed[person] ?? []).some(row => row.actor === other)
+      // 本次已核 recognizedFrom 的来源
+      || recognizedSources.has(directionKey(person, other));
+    audible[person] = people.filter(other => other !== person
+      && (afterByDirection.get(directionKey(other, person))?.hearing ?? 'none') !== 'none'
+      && known(other));
+  }
+
+  return {
+    locations,
+    present,
+    currentDoing,
+    noticed,
+    audible,
+    baseReach: baseReach.map(row => ({ ...row })),
+    reach,
+  };
+}
+
 function samePerception(
   item: { readonly channel: string; readonly fragment: string; readonly recognizedFrom?: string },
   delivery: PlannedDelivery,
@@ -654,6 +1065,31 @@ export const openBeat: OpenBeat = (access) => {
     let firstBeat: { readonly candidates: ReadonlyMap<string, BeatCandidate> } | null = null;
     let deliveriesForCarry: readonly DeliveryStanding[] = [];
     let retainableRefs: readonly string[] = [];
+    /**
+     * 本场派发事实累计器（跨两拍复用同一对象）：由 dispatchBeat 第 8 参逐 run 记账。
+     * runtimeEntered 是本地进入运行端次数；hostStarted 才是已确认启动的宿主次数；
+     * hostStartAttempts/hostStartUnknown 分别记启动尝试与未知；close 不清零。
+     */
+    const dispatchSink: MutableBeatDispatchFacts = {
+      runtimeEntered: 0,
+      hostStartAttempts: 0,
+      hostStarted: 0,
+      hostStartUnknown: 0,
+    };
+    /** 呈现用只读快照：派生成 hostSend（已知未启动=未发送，否则 unknown）与 billed=unknown。 */
+    const dispatchFactsSnapshot = (): BeatDispatchFacts => {
+      const view: BeatDispatchFacts = {
+        runtimeEntered: dispatchSink.runtimeEntered,
+        hostStartAttempts: dispatchSink.hostStartAttempts,
+        hostStarted: dispatchSink.hostStarted,
+        hostStartUnknown: dispatchSink.hostStartUnknown,
+        hostSend: dispatchSink.hostStartAttempts === 0 && dispatchSink.hostStartUnknown === 0
+          ? 'not-sent'
+          : 'unknown',
+        billed: 'unknown',
+      };
+      return Object.freeze(view);
+    };
 
     const sessionAbort = new AbortController();
     const onAccessAbort = (): void => {
@@ -684,7 +1120,7 @@ export const openBeat: OpenBeat = (access) => {
       try {
         const liveBook: unknown = p.access.book;
         if (!isRecord(liveBook)) return false;
-        if (bookSignature(liveBook as unknown as CurrentBook) !== p.bookSig) return false;
+        if (bookSignature(liveBook) !== p.bookSig) return false;
         const liveScene: unknown = p.access.scene;
         if (!isRecord(liveScene)) return false;
         if (sceneSignature(liveScene as unknown as BoundScene) !== p.sceneSig) return false;
@@ -750,7 +1186,7 @@ export const openBeat: OpenBeat = (access) => {
     });
 
     /** 把第二拍计划折成真实 Exchange：候选来自第一拍，chosen/deliveries 只走本拍已核。 */
-    const buildSecondExchange = (plan: Plan): Exchange => {
+    const buildSecondExchange = (plan: Plan, afterReach: readonly StageReach[]): Exchange => {
       const candidates: ActorCandidate[] = [];
       if (firstBeat !== null) {
         for (const candidate of firstBeat.candidates.values()) {
@@ -776,7 +1212,7 @@ export const openBeat: OpenBeat = (access) => {
         through: p.through,
         place: p.place,
         people: [...p.people],
-        reach: p.reach.map(row => ({ ...row })),
+        reach: afterReach.map(row => ({ ...row })),
         candidates,
         chosen: [...plan.selected],
         deliveries,
@@ -803,13 +1239,18 @@ export const openBeat: OpenBeat = (access) => {
         if (closed) return fail('stale');
 
         const record: RecordedRequest[] = [];
-        const dispatched = await dispatchBeat(
+        // 第 7 参是 aftermath（首拍没有）；第 8 参才是本场共享的派发事实累计器。
+        const dispatched: Result<readonly BeatRow[]> | undefined = await dispatchBeat(
           p.exchange0,
           p.lives,
           recordingRuntime(record),
           portOf(),
           p.book.carry,
+          p.scene.entry,
+          undefined,
+          dispatchSink,
         );
+        if (dispatched === undefined) return fail('unavailable');
         if (closed) return fail('stale');
         if (!dispatched.ok) return fail(dispatched.code);
         const settle = await settleAfterDispatch();
@@ -834,6 +1275,7 @@ export const openBeat: OpenBeat = (access) => {
     const next = async (
       selected: readonly string[],
       deliveries: readonly Forward[],
+      changes?: readonly EntryChangeInput[],
     ): Promise<Result<Rehearsal>> => {
       try {
         if (closed) return fail('stale');
@@ -844,6 +1286,29 @@ export const openBeat: OpenBeat = (access) => {
         if (!planned.ok) return fail(planned.code);
         const plan = planned.value;
 
+        // R1-3：planNext 已用变化前 reach 校验第一拍转送；此处再校验 changes 并构造变化后处境。
+        // 非法 changes 不派第二拍；nextUsed 已置位，本场不能重抽。
+        let aftermath: EntryAftermath | undefined;
+        let afterReach: readonly StageReach[] = p.reach;
+        // changes 缺省或 [] = 没声明任何变化：走与旧路径逐字段一致的路线（不构造 aftermath）。
+        if (changes !== undefined && (!Array.isArray(changes) || changes.length > 0)) {
+          if (p.scene.entry === undefined || p.entryLives === undefined) return fail('blocked');
+          const changed = readChanges(changes, plan.selected, firstBeat.candidates, plan.deliveries, p.people, p.place);
+          if (!changed.ok) return fail(changed.code);
+          // R2-3 / R3-2：显式 doing/location 与作者保留事项直接冲突且无合法依据，或 location 命中
+          // reserved 却要转给缺独立明确依据的 noticedBy 收件人时，整条 next 拒绝；
+          // 此刻尚未预检/派发，零新增；只回安全 code（conflict），不回显 reserved 原文。
+          if (reservedChangeConflict(
+            changed.value, firstBeat.candidates, plan.selected, plan.deliveries, p.scene.writer.reserved,
+          )) {
+            return fail('conflict');
+          }
+          aftermath = buildEntryAftermath(
+            changed.value, p.people, p.place, p.reach, p.reachByDirection, p.entryLives, plan.deliveries,
+          );
+          afterReach = aftermath.reach as readonly StageReach[];
+        }
+
         const pre = await precheck();
         if (pre === 'cancelled') return { ok: true, value: { rows: cancelledRows(), retainable: [] } };
         if (pre === 'unavailable') return fail('unavailable');
@@ -851,13 +1316,17 @@ export const openBeat: OpenBeat = (access) => {
         if (closed) return fail('stale');
 
         const record: RecordedRequest[] = [];
-        const dispatched = await dispatchBeat(
-          buildSecondExchange(plan),
+        const dispatched: Result<readonly BeatRow[]> | undefined = await dispatchBeat(
+          buildSecondExchange(plan, afterReach),
           p.lives,
           recordingRuntime(record),
           portOf(),
           p.book.carry,
+          p.scene.entry,
+          aftermath,
+          dispatchSink,
         );
+        if (dispatched === undefined) return fail('unavailable');
         if (closed) return fail('stale');
         if (!dispatched.ok) return fail(dispatched.code);
         const settle = await settleAfterDispatch();
@@ -969,7 +1438,23 @@ export const openBeat: OpenBeat = (access) => {
       try { sessionAbort.abort(); } catch { /* 仅本场取消信号 */ }
     };
 
-    const session: BeatSession = { first, next, carryFor, close };
+    // dispatched/dispatchFacts 是新增方法但必须不可枚举：旧 2037 测严格断言 Object.keys(session)
+    // 只有四个旧键，且会话对象仍须 Object.isFrozen === true。defineProperty 后再 freeze。
+    // R2-2：dispatched() 只回已确认启动的宿主演员次数（hostStarted），不再回本地 runtime.run 次数；
+    // dispatchFacts() 每次返回独立冻结快照，区分本地进入/启动尝试/已启动/未知、发送与计费。
+    const session = { first, next, carryFor, close } as BeatSession;
+    Object.defineProperty(session, 'dispatched', {
+      value: () => dispatchSink.hostStarted,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+    Object.defineProperty(session, 'dispatchFacts', {
+      value: () => dispatchFactsSnapshot(),
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
     return { ok: true, value: Object.freeze(session) };
   } catch {
     return fail('invalid');

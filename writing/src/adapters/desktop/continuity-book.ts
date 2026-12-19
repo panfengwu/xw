@@ -1430,5 +1430,13 @@ export function createContinuityBookAccess(deps: ContinuityBookDeps): BookAccess
     return { ok: true, value: nextBook };
   };
 
-  return { current, fromFormal, commit };
+  /**
+   * 只读的写代次：与 remember/forget/commit/fromFormal 用的是同一份 epochs（deps.epochOf），
+   * 同一 projectIdentity 的每次写入后递增；不触碰存储队列，不推进代次，别的项目互不影响。
+   * 调用方（入场试演）用它发现“写入后又删回 missing”或跨会话旧授权复活并作废旧候选。
+   */
+  const epoch: NonNullable<BookAccess<DshToolRunContext>['epoch']> = (projectIdentity) =>
+    deps.epochOf(projectIdentity);
+
+  return { current, fromFormal, commit, epoch };
 }

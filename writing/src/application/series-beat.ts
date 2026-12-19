@@ -9,7 +9,9 @@
  */
 
 import { actorPrompt, buildActorPacket } from '../domain/actor-context.js';
-import type { Carry } from './continuity-contract.js';
+import type { EntryActorLife, EntrySceneProjection } from '../domain/entry-scene.js';
+import type { Carry, EntryAftermath, MutableBeatDispatchFacts } from './continuity-contract.js';
+export type { EntryAftermath } from './continuity-contract.js';
 import type {
   ActorKnowledgeInput,
   ActorOwnOutward,
@@ -18,7 +20,7 @@ import type {
 } from '../domain/actor-context.js';
 import { validateActorOutput } from '../domain/actor-stage.js';
 import type { ActorCandidate, StageReach } from '../domain/actor-stage.js';
-import type { ActorRuntimeOutcome, ActorRuntimePort, ActorRuntimePreflight } from './actor-runtime.js';
+import type { ActorHostStartEvent, ActorRuntimeOutcome, ActorRuntimePort, ActorRuntimePreflight } from './actor-runtime.js';
 import type {
   BeatPort,
   BeatRow,
@@ -51,6 +53,7 @@ const MAX_BASIS = 400;
 const MAX_NOTE = 400;
 const MAX_ENTRY_TEXT = 2000;
 const MAX_BASIC_LABEL = 200;
+const MAX_AFTERMATH_DOING = 4000;
 const AT_CUT_KEEP = 3;
 const AT_CUT_MAX = 160;
 
@@ -241,6 +244,254 @@ function priorFor(holder: string, carry: readonly Carry[]): Pick<ActorPacketInpu
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* 新入场路线：EntrySceneProjection 与 exchange 的最小一致性校验        */
+/* ------------------------------------------------------------------ */
+
+/** 与 A 的 requireText 同口径：非空（trim 后）且有界，不改写原文。 */
+function isEntryText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= max && value.trim().length > 0;
+}
+
+/**
+ * 校验新入场路线投影与本次 exchange 的最小一致性（只读，不改输入）：
+ * - entry.people 必须与 exchange.people 同名、同序，每人有 life 对象；
+ * - entry.asOf 非空（≤200），每人的 life.asOf 与 entry.asOf 相同（同一入场时点）；
+ * - entry.place 非空（≤200）；
+ * - entry.reach 是合法有向行（无重复、无自指、人都在场），且逐对实际可达与 exchange.reach 语义一致：
+ *   exchange 缺行按旧口径即不可见、不可传；entry 缺行同样按此默认，只有实际语义一致才通过。
+ * 通过时返回按人名索引的本人 life；不通过返回 undefined（调用方统一判 invalid）。
+ */
+export function validateEntryProjection(
+  entry: unknown,
+  people: readonly string[],
+  reachByDirection: ReadonlyMap<string, StageReach>,
+): ReadonlyMap<string, EntryActorLife> | undefined {
+  try {
+    if (!isRecord(entry)) return undefined;
+    const asOf = entry.asOf;
+    if (!isEntryText(asOf, 200)) return undefined;
+    if (!isEntryText(entry.place, MAX_PLACE_KEY)) return undefined;
+    const rawPeople = entry.people;
+    if (!Array.isArray(rawPeople) || rawPeople.length !== people.length) return undefined;
+    const lives = new Map<string, EntryActorLife>();
+    for (let index = 0; index < people.length; index += 1) {
+      const person = people[index];
+      if (person === undefined) return undefined;
+      const rawPerson: unknown = rawPeople[index];
+      if (!isRecord(rawPerson)) return undefined;
+      if (rawPerson.name !== person) return undefined;
+      const life = rawPerson.life;
+      if (!isRecord(life)) return undefined;
+      if (life.asOf !== asOf) return undefined;
+      if (typeof life.note !== 'string' || life.note.trim().length === 0) return undefined;
+      for (const bucket of ['history', 'feelings', 'plans', 'doing', 'sayings', 'obligations', 'unknowns']) {
+        if (!Array.isArray(life[bucket])) return undefined;
+      }
+      lives.set(person, life as unknown as EntryActorLife);
+    }
+    const rawReach = entry.reach;
+    if (!Array.isArray(rawReach)) return undefined;
+    const entryReach = new Map<string, { readonly sight: boolean; readonly hearing: 'none' | 'partial' | 'clear' }>();
+    for (const rawRow of rawReach) {
+      if (!isRecord(rawRow)) return undefined;
+      const from = rawRow.from;
+      const to = rawRow.to;
+      if (!isKey(from, MAX_PERSON_KEY) || !isKey(to, MAX_PERSON_KEY)) return undefined;
+      if (!people.includes(from) || !people.includes(to) || from === to) return undefined;
+      if (typeof rawRow.sight !== 'boolean') return undefined;
+      const hearing = rawRow.hearing;
+      if (hearing !== 'none' && hearing !== 'partial' && hearing !== 'clear') return undefined;
+      const key = directionKey(from, to);
+      if (entryReach.has(key)) return undefined;
+      entryReach.set(key, { sight: rawRow.sight, hearing });
+    }
+    for (const from of people) {
+      for (const to of people) {
+        if (from === to) continue;
+        const key = directionKey(from, to);
+        const entryRow = entryReach.get(key);
+        const exchangeRow = reachByDirection.get(key);
+        if ((entryRow?.sight ?? false) !== (exchangeRow?.sight ?? false)) return undefined;
+        if ((entryRow?.hearing ?? 'none') !== (exchangeRow?.hearing ?? 'none')) return undefined;
+      }
+    }
+    return lives;
+  } catch {
+    return undefined;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* R1-3 明确场面变化：aftermath 的形状校验与内部索引                    */
+/* ------------------------------------------------------------------ */
+
+/** 合法有向行：与 exchange.reach 同一口径（键恰为 4、人都在场、非自指、不重复）。 */
+function readReachRows(
+  raw: unknown,
+  people: readonly string[],
+): { readonly rows: readonly StageReach[]; readonly byDirection: ReadonlyMap<string, StageReach> } | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  if (raw.length > MAX_REACH) return undefined;
+  const personSet = new Set(people);
+  const rows: StageReach[] = [];
+  const byDirection = new Map<string, StageReach>();
+  for (const rawRow of raw as unknown[]) {
+    if (!isRecord(rawRow)) return undefined;
+    const keys = Object.keys(rawRow);
+    if (keys.length !== 4 || !keys.includes('from') || !keys.includes('to')
+      || !keys.includes('sight') || !keys.includes('hearing')) return undefined;
+    const from = rawRow.from;
+    const to = rawRow.to;
+    const sight = rawRow.sight;
+    const hearing = rawRow.hearing;
+    if (!isKey(from, MAX_PERSON_KEY) || !isKey(to, MAX_PERSON_KEY)) return undefined;
+    if (!personSet.has(from) || !personSet.has(to)) return undefined;
+    if (from === to) return undefined;
+    if (typeof sight !== 'boolean') return undefined;
+    if (hearing !== 'none' && hearing !== 'partial' && hearing !== 'clear') return undefined;
+    const key = directionKey(from, to);
+    if (byDirection.has(key)) return undefined;
+    const row: StageReach = { from, to, sight, hearing };
+    byDirection.set(key, row);
+    rows.push(row);
+  }
+  return { rows, byDirection };
+}
+
+/**
+ * 已经过形状校验的 EntryAftermath（内部索引版）：
+ * - present / noticed / audible 必须逐人齐全；
+ * - currentDoing 只对被 change 的人有键（值 string|null）；
+ * - baseReach 用于第一拍 deliveries 与 entry 投影的合法性；reach 是变化后可达上限。
+ */
+interface AftermathView {
+  readonly locations: ReadonlyMap<string, string>;
+  readonly present: ReadonlyMap<string, readonly string[]>;
+  readonly currentDoing: ReadonlyMap<string, string | null>;
+  readonly noticed: ReadonlyMap<string, readonly { readonly actor: string; readonly from: string; readonly to: string }[]>;
+  readonly audible: ReadonlyMap<string, readonly string[]>;
+  readonly baseReach: readonly StageReach[];
+  readonly baseReachByDirection: ReadonlyMap<string, StageReach>;
+  readonly reach: readonly StageReach[];
+  readonly reachByDirection: ReadonlyMap<string, StageReach>;
+}
+
+/** 读取 aftermath：只接受完整、自洽、白名单字段；任一不合返回 undefined（调用方判 invalid）。 */
+function readAftermath(raw: unknown, people: readonly string[]): AftermathView | undefined {
+  try {
+    if (!isRecord(raw)) return undefined;
+    const allowed = ['locations', 'present', 'currentDoing', 'noticed', 'audible', 'baseReach', 'reach'];
+    for (const key of Object.keys(raw)) if (!allowed.includes(key)) return undefined;
+    const personSet = new Set(people);
+
+    const base = readReachRows(raw['baseReach'], people);
+    const after = readReachRows(raw['reach'], people);
+    if (base === undefined || after === undefined) return undefined;
+
+    const rawLocations = raw['locations'];
+    if (!isRecord(rawLocations)) return undefined;
+    const locations = new Map<string, string>();
+    for (const key of Object.keys(rawLocations)) {
+      if (!personSet.has(key)) return undefined;
+      const value = rawLocations[key];
+      if (!isKey(value, MAX_PLACE_KEY)) return undefined;
+      locations.set(key, value);
+    }
+    if (locations.size !== people.length) return undefined;
+
+    const readNameList = (value: unknown, self: string): readonly string[] | undefined => {
+      if (!Array.isArray(value)) return undefined;
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const item of value as unknown[]) {
+        if (!isKey(item, MAX_PERSON_KEY)) return undefined;
+        if (!personSet.has(item) || item === self || seen.has(item)) return undefined;
+        seen.add(item);
+        out.push(item);
+      }
+      return out;
+    };
+
+    const rawPresent = raw['present'];
+    if (!isRecord(rawPresent)) return undefined;
+    const present = new Map<string, readonly string[]>();
+    for (const person of people) {
+      const names = readNameList(rawPresent[person], person);
+      if (names === undefined) return undefined;
+      present.set(person, names);
+    }
+    if (Object.keys(rawPresent).some(key => !personSet.has(key))) return undefined;
+
+    const rawCurrentDoing = raw['currentDoing'];
+    if (!isRecord(rawCurrentDoing)) return undefined;
+    const currentDoing = new Map<string, string | null>();
+    for (const key of Object.keys(rawCurrentDoing)) {
+      if (!personSet.has(key)) return undefined;
+      const value = rawCurrentDoing[key];
+      if (value === null) {
+        currentDoing.set(key, null);
+        continue;
+      }
+      if (typeof value !== 'string' || value.length > MAX_AFTERMATH_DOING) return undefined;
+      if (value.trim().length === 0) {
+        currentDoing.set(key, null);
+        continue;
+      }
+      if (!isFree(value, MAX_AFTERMATH_DOING)) return undefined;
+      currentDoing.set(key, value);
+    }
+
+    const rawNoticed = raw['noticed'];
+    if (!isRecord(rawNoticed)) return undefined;
+    const noticed = new Map<string, readonly { readonly actor: string; readonly from: string; readonly to: string }[]>();
+    for (const person of people) {
+      const value = rawNoticed[person];
+      if (!Array.isArray(value)) return undefined;
+      const rows: { readonly actor: string; readonly from: string; readonly to: string }[] = [];
+      for (const item of value as unknown[]) {
+        if (!isRecord(item)) return undefined;
+        const keys = Object.keys(item);
+        if (keys.length !== 3 || !keys.includes('actor') || !keys.includes('from') || !keys.includes('to')) {
+          return undefined;
+        }
+        const actor = item['actor'];
+        const from = item['from'];
+        const to = item['to'];
+        if (!isKey(actor, MAX_PERSON_KEY) || !personSet.has(actor)) return undefined;
+        if (!isKey(from, MAX_PLACE_KEY) || !isKey(to, MAX_PLACE_KEY)) return undefined;
+        rows.push({ actor, from, to });
+      }
+      noticed.set(person, rows);
+    }
+    if (Object.keys(rawNoticed).some(key => !personSet.has(key))) return undefined;
+
+    const rawAudible = raw['audible'];
+    if (!isRecord(rawAudible)) return undefined;
+    const audible = new Map<string, readonly string[]>();
+    for (const person of people) {
+      const names = readNameList(rawAudible[person], person);
+      if (names === undefined) return undefined;
+      audible.set(person, names);
+    }
+    if (Object.keys(rawAudible).some(key => !personSet.has(key))) return undefined;
+
+    return {
+      locations,
+      present,
+      currentDoing,
+      noticed,
+      audible,
+      baseReach: base.rows,
+      baseReachByDirection: base.byDirection,
+      reach: after.rows,
+      reachByDirection: after.byDirection,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 校验 Exchange 并为每位人物装配独立的下一拍请求（顺序按 people）。
  *
@@ -249,7 +500,13 @@ function priorFor(holder: string, carry: readonly Carry[]): Pick<ActorPacketInpu
  */
 export const nextRequests: NextRequests = (scene, lives) => buildRequests(scene, lives, []);
 
-function buildRequests(scene: Exchange, lives: readonly Life[], carry: readonly Carry[]): Result<readonly IndividualRequest[]> {
+function buildRequests(
+  scene: Exchange,
+  lives: readonly Life[],
+  carry: readonly Carry[],
+  entry?: EntrySceneProjection,
+  aftermath?: EntryAftermath,
+): Result<readonly IndividualRequest[]> {
   const rawScene: unknown = scene;
   const rawLives: unknown = lives;
   if (!isRecord(rawScene)) return fail('invalid');
@@ -295,6 +552,24 @@ function buildRequests(scene: Exchange, lives: readonly Life[], carry: readonly 
     const key = directionKey(from, to);
     if (reachByDirection.has(key)) return fail('invalid');
     reachByDirection.set(key, { from, to, sight, hearing });
+  }
+
+  // R1-3 变化后处境（仅 entry 路线）：形状不合或与 entry 路线混用一律 invalid。
+  let after: AftermathView | undefined;
+  if (aftermath !== undefined) {
+    if (entry === undefined) return fail('invalid');
+    after = readAftermath(aftermath, people);
+    if (after === undefined) return fail('invalid');
+  }
+  // 第一拍 deliveries 与 entry 投影的 reach 一致性都用变化前的 baseReach 比；
+  // 变化后的 reach（scene.reach = afterReach）只决定第二拍的 audible 等处境。
+  const baseReachByDirection = after === undefined ? reachByDirection : after.baseReachByDirection;
+
+  // 新入场路线：可选 entry 投影必须与本次 exchange 同人、同序、同一入场时点，且 reach 语义一致。
+  let entryLives: ReadonlyMap<string, EntryActorLife> | undefined;
+  if (entry !== undefined) {
+    entryLives = validateEntryProjection(entry, people, baseReachByDirection);
+    if (entryLives === undefined) return fail('invalid');
   }
 
   // candidates：本拍候选取材；candidateId 唯一，actor 必须在场。
@@ -411,7 +686,7 @@ function buildRequests(scene: Exchange, lives: readonly Life[], carry: readonly 
     const channel: DeliveryChannel = rawChannel === undefined
       ? (candidate.outcome === 'act' ? 'saw' : 'heard')
       : rawChannel;
-    const reachRow = reachByDirection.get(directionKey(candidate.actor, toHolder));
+    const reachRow = baseReachByDirection.get(directionKey(candidate.actor, toHolder));
     if (channel === 'heard') {
       if (candidate.outcome !== 'speak') return fail('blocked');
       if (reachRow?.hearing !== 'clear') return fail('blocked');
@@ -462,25 +737,11 @@ function buildRequests(scene: Exchange, lives: readonly Life[], carry: readonly 
     const life = read.value.get(person);
     if (life === undefined) return fail('scope');
 
-    // 在场：只取 from→本人 sight 为真者，按 people 顺序，不含本人。
-    const present = people.filter(other => other !== person
-      && reachByDirection.get(directionKey(other, person))?.sight === true);
-
-    const knowledge: ActorKnowledgeInput[] = [];
-    const recent: { readonly kind: 'feeling' | 'plan'; readonly text: string }[] = [];
-    for (const entry of life.entries) {
-      if (entry.kind === 'feeling' || entry.kind === 'plan') {
-        recent.push({ kind: entry.kind, text: entry.text });
-        continue;
-      }
-      const acquisition = acquisitionOf(entry.kind);
-      knowledge.push({
-        text: entry.text,
-        ...(acquisition === undefined ? {} : { acquisition }),
-      });
-    }
-    // 只带最近三项本人早先近况（按 entries 顺序取最后三项 feeling/plan），旧条目不抹掉原 Life。
-    const atCut = recent.slice(-AT_CUT_KEEP).map(entry => cutItem(entry.kind, entry.text));
+    // 在场：变化后（aftermath）用显式 present；否则仍只取 from→本人 sight 为真者，按 people 顺序，不含本人。
+    const present = after !== undefined
+      ? [...(after.present.get(person) ?? [])]
+      : people.filter(other => other !== person
+        && reachByDirection.get(directionKey(other, person))?.sight === true);
 
     // 本人已选外显：只取 chosen 中 actor===本人的 speak/act；未选/propose/silent 不进。
     const ownOutward: ActorOwnOutward[] = [];
@@ -510,6 +771,58 @@ function buildRequests(scene: Exchange, lives: readonly Life[], carry: readonly 
         sourceId: delivery.fromCandidateId,
       });
     }
+
+    const entryLife = entryLives?.get(person);
+    if (entryLife !== undefined) {
+      // 新入场路线：只投本人 entry life（history/feelings/plans/doing/sayings/obligations/unknowns），
+      // 不再从旧 Life.entries 投 knowledge/atCut（新工具给的是空 entries 的 lives）。
+      // R1-4：默认 situation.doing 只 join basis !== 'unknown' 的 doing；unknown 仍完整留在 entryLife.doing。
+      const doing = entryLife.doing
+        .filter(item => item.basis !== 'unknown' && item.text.length > 0)
+        .map(item => item.text)
+        .join('；');
+      const noticeRows = after?.noticed.get(person) ?? [];
+      const audibleNames = after?.audible.get(person);
+      const input: ActorPacketInput = {
+        ...priorFor(person, carry),
+        actor: person,
+        location: after?.locations.get(person) ?? place,
+        present,
+        ...(doing.length === 0 ? {} : { doing }),
+        entryLife,
+        ...(perceptions.length === 0 ? {} : { perceptions }),
+        ...(ownOutward.length === 0 ? {} : { ownOutward }),
+        ...(after === undefined ? {} : {
+          ...(after.currentDoing.has(person) ? { currentDoing: after.currentDoing.get(person) ?? null } : {}),
+          ...(noticeRows.length === 0 ? {} : { noticedChanges: noticeRows }),
+          ...(audibleNames === undefined ? {} : { audible: audibleNames }),
+        }),
+      };
+      const built = buildActorPacket(input);
+      if ((input.priorActions && !built.packet.priorActions) || (input.priorScene && !built.packet.priorScene)) {
+        return fail('invalid');
+      }
+      // 形状不合的 entryLife 会被白名单拷贝整份拒绝；此时不得悄悄退回旧包继续派发。
+      if (built.packet.entryLife === undefined) return fail('invalid');
+      requests.push({ actor: person, packet: built.packet, prompt: actorPrompt(built.packet) });
+      continue;
+    }
+
+    const knowledge: ActorKnowledgeInput[] = [];
+    const recent: { readonly kind: 'feeling' | 'plan'; readonly text: string }[] = [];
+    for (const item of life.entries) {
+      if (item.kind === 'feeling' || item.kind === 'plan') {
+        recent.push({ kind: item.kind, text: item.text });
+        continue;
+      }
+      const acquisition = acquisitionOf(item.kind);
+      knowledge.push({
+        text: item.text,
+        ...(acquisition === undefined ? {} : { acquisition }),
+      });
+    }
+    // 只带最近三项本人早先近况（按 entries 顺序取最后三项 feeling/plan），旧条目不抹掉原 Life。
+    const atCut = recent.slice(-AT_CUT_KEEP).map(item => cutItem(item.kind, item.text));
 
     const input: ActorPacketInput = {
       ...priorFor(person, carry),
@@ -668,15 +981,72 @@ function interpretOutcome(
   return { holder, state: 'candidate', candidate };
 }
 
+/* ---------------------------------------------------------------------------
+ * 宿主启动事实：每条 runtime.run 一个槽，只前进不回退。
+ * - runtimeEntered 计本地进入运行端（不是已启动/已发送）；
+ * - hostStartAttempts 计收到 start-attempted 或 started 的槽；
+ * - hostStarted 计收到 started 的槽（真正被确认的宿主启动）；
+ * - hostStartUnknown 计既未确认启动、也未收到 not-started 的槽（含旧替身完全不发事件）。
+ * ------------------------------------------------------------------------- */
+
+type HostStartStage = 0 | 1 | 2 | 3;
+
+interface HostStartSlot {
+  stage: HostStartStage;
+}
+
+const HOST_START_EVENT_STAGE: Readonly<Record<ActorHostStartEvent, Exclude<HostStartStage, 0>>> = {
+  'not-started': 1,
+  'start-attempted': 2,
+  started: 3,
+};
+
+const HOST_START_FACT_KEYS = ['runtimeEntered', 'hostStartAttempts', 'hostStarted', 'hostStartUnknown'] as const;
+
+/** 进入一次 runtime.run：先记一条 unknown 槽（尚未确认启动，也还没收到 not-started）。 */
+function beginHostStartSlot(facts: MutableBeatDispatchFacts | undefined): HostStartSlot {
+  if (facts !== undefined) {
+    facts.runtimeEntered += 1;
+    facts.hostStartUnknown += 1;
+  }
+  return { stage: 0 };
+}
+
+/**
+ * 按事件推进一条槽：not-started 消去 unknown；start-attempted 记尝试；started 记确认启动
+ * 并消去 unknown。只认三个合法事件；重复、迟到或逆序的回调（含 dispatchBeat 已返回之后）
+ * 一律不重复累计、不回退。
+ */
+function noteHostStart(facts: MutableBeatDispatchFacts | undefined, slot: HostStartSlot, event: unknown): void {
+  if (facts === undefined || typeof event !== 'string' || !Object.hasOwn(HOST_START_EVENT_STAGE, event)) return;
+  const next = HOST_START_EVENT_STAGE[event as ActorHostStartEvent];
+  if (next <= slot.stage) return;
+  const previous = slot.stage;
+  slot.stage = next;
+  if (next === 1) {
+    facts.hostStartUnknown -= 1;
+    return;
+  }
+  if (previous < 2) facts.hostStartAttempts += 1;
+  if (next === 3) {
+    facts.hostStarted += 1;
+    if (previous !== 1) facts.hostStartUnknown -= 1;
+  }
+}
+
 /**
  * 派发一拍：先为 people 每人造好独立请求，再逐人预检隔离、核活、限流调用运行端。
  *
  * - 预检失败/隔离声明不足/抛错的人绝不调用 runtime.run，分别记 unverified/failed。
  * - 首次 verify 为假 → 整体 {ok:false, code:'unavailable'}，不预检不调用。
  * - 发前复核为假 → 不再发起后续调用并丢本批；发后复核为假 → 丢本批（'stale'）。
+ * - 真正启动前的 canStart 复核为假（可能是异步配置解析期间已知失效）→ 不启动该演员，
+ *   整批置 stale 并 abort 其它在途 guard（当前 run 由运行端自行报 not-started）。
  * - port.signal 取消 → 未完成者记 'cancelled'，已完成的保留；取消后不再发起调用。
  * - 本地超时 → 记 'timeout' 并 abort 该调用 signal，迟到结果不采用、不重抽。
  * - 在途最多 3 个，人员多时按 people 顺序排队；返回行按 people 顺序。
+ * - 第 8 参 facts（可写累计器）逐 run 记录进入/启动尝试/确认启动/未知；同一对象可在两拍间累计。
+ *   旧调用不传 facts 时 request 形状与行结果都不变（不附带 canStart/onHostStart）。
  */
 export async function dispatchBeat(
   scene: Exchange,
@@ -684,8 +1054,11 @@ export async function dispatchBeat(
   runtime: ActorRuntimePort,
   port: BeatPort,
   carry: readonly Carry[] = [],
+  entry?: EntrySceneProjection,
+  aftermath?: EntryAftermath,
+  facts?: MutableBeatDispatchFacts,
 ): Promise<Result<readonly BeatRow[]>> {
-  const built = buildRequests(scene, lives, carry);
+  const built = buildRequests(scene, lives, carry, entry, aftermath);
   if (!built.ok) return built;
   const requests = built.value;
 
@@ -695,6 +1068,12 @@ export async function dispatchBeat(
   }
   const badPort = portFailure(port);
   if (badPort !== undefined) return badPort;
+  // 可写累计器由 openBeat 在两次 dispatchBeat 之间复用：只做数值兜底，绝不重置已有累计。
+  if (facts !== undefined) {
+    for (const key of HOST_START_FACT_KEYS) {
+      if (typeof facts[key] !== 'number' || !Number.isFinite(facts[key])) facts[key] = 0;
+    }
+  }
   const timeoutMs = port.timeoutMs;
   const outer = port.signal;
   const total = requests.length;
@@ -847,14 +1226,38 @@ export async function dispatchBeat(
     const guard = createGuard(outer, timeoutMs);
     activeGuards.add(guard);
     launchedAny = true;
+
+    // 启动前复核：即使发前 verify 已过，真正启动宿主前仍要再核一次（异步配置解析后才启动）。
+    // 若此时已知失效：整批置 stale、abort 除当前外的在途 guard、返回 false 让当前运行端
+    // 自己报 not-started 后返回（计数与旧包丢弃一致），并阻止后续再启动新 actor。
+    const canStart = async (): Promise<boolean> => {
+      if (invalidated !== null || outer.aborted || guard.stop !== null) return false;
+      let alive = false;
+      try { alive = await checkAlive(); } catch { alive = false; }
+      if (invalidated !== null || outer.aborted || guard.stop !== null) return false;
+      if (!alive) {
+        invalidated = 'stale';
+        for (const other of activeGuards) if (other !== guard) other.abort('invalidated');
+        pump();
+        return false;
+      }
+      return true;
+    };
+
+    const slot = beginHostStartSlot(facts);
     let result: Guarded<ActorRuntimeOutcome>;
     try {
+      // 旧调用（不传第 8 参 facts）的 request 形状与行为逐字不变：不添加新键。
+      // 只有传了 facts 的新调用才把 canStart/onHostStart 交给运行端。
       const pending = Promise.resolve(runtime.run({
         actor: holder,
         packet: request.packet,
         prompt: request.prompt,
         signal: guard.signal,
         timeoutMs,
+        ...(facts === undefined
+          ? {}
+          : { canStart, onHostStart: (event: ActorHostStartEvent) => noteHostStart(facts, slot, event) }),
       }));
       result = await guarded(pending, guard);
     } catch {
