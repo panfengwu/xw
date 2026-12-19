@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-writing",
-  "version": "0.2.51",
+  "version": "0.2.52",
   "private": true,
   "type": "module",
   "description": "DSH writing preset: continuation, story records, character knowledge, relationship changes, plotline recall, author-confirmed old-chapter backfill, and opt-in world sandbox, read-only author profiles/ledger and isolated character actors.",

@@ -102,6 +102,85 @@ const ACTION_KEYS: Readonly<Record<EntrySceneAction, ReadonlySet<string>>> = {
   discard: new Set(['action', 'projectDir']),
 };
 
+/**
+ * 普通注册声明把四个动作的字段都放在同一份 parameters 里；严格调用方/模型可能给
+ * 未使用字段补空串或空数组。兼容只接受可证明为空模板的跨动作字段：字符串必须精确
+ * 为 ''，数组必须精确为 []。未知键和真实非空错动作数据一律拒绝，不能静默忽略。
+ */
+const ENTRY_ARGUMENT_KEYS: ReadonlySet<string> = new Set([
+  'action', 'projectDir', 'sourcePath', 'owner', 'cutoff', 'at', 'place', 'protagonist',
+  'locked', 'reserved', 'people', 'reach', 'selected', 'deliveries', 'changes',
+]);
+
+const EMPTY_PLACEHOLDER_ARGUMENT_TYPES: Readonly<Record<string, 'string' | 'array'>> = {
+  sourcePath: 'string', owner: 'string', cutoff: 'string', at: 'string', place: 'string', protagonist: 'string',
+  locked: 'array', reserved: 'array', people: 'array', reach: 'array',
+  selected: 'array', deliveries: 'array', changes: 'array',
+};
+
+/**
+ * life 的七类共用一个对象声明。仅当某一类不适用的整组字段都是已证的中性默认值时，
+ * 才把它们视为“全字段形状”的空模板并剥掉；部分跨类字段、非默认/含实义跨类值仍交
+ * 领域校验拒绝。空的可选 quote 单独视为缺省，basis=fixed 的实引文要求不变。
+ */
+const ENTRY_LIFE_DECLARED_FIELDS = [
+  'kind', 'text', 'basis', 'quote', 'heard', 'origin', 'sourceKnown', 'meaningKnown',
+  'belief', 'debtKind', 'role', 'counterparty', 'status',
+] as const;
+const ENTRY_LIFE_DECLARED_FIELD_SET: ReadonlySet<string> = new Set(ENTRY_LIFE_DECLARED_FIELDS);
+
+const ENTRY_LIFE_NEUTRAL_CROSS_FIELDS = {
+  heard: 'whole',
+  origin: 'unknown',
+  sourceKnown: false,
+  meaningKnown: false,
+  belief: 'unknown',
+  debtKind: 'promise',
+  role: 'promisor',
+  counterparty: '',
+  status: 'open',
+} as const;
+type EntryLifeNeutralCrossField = keyof typeof ENTRY_LIFE_NEUTRAL_CROSS_FIELDS;
+
+interface EntryLifeCompatSpec {
+  readonly allowed: readonly string[];
+  readonly neutralCross: readonly EntryLifeNeutralCrossField[];
+}
+
+const ENTRY_LIFE_COMPAT: Readonly<Record<string, EntryLifeCompatSpec>> = {
+  history: {
+    allowed: ['kind', 'text', 'basis', 'quote'],
+    neutralCross: ['heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief', 'debtKind', 'role', 'counterparty', 'status'],
+  },
+  feeling: {
+    allowed: ['kind', 'text', 'basis', 'quote'],
+    neutralCross: ['heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief', 'debtKind', 'role', 'counterparty', 'status'],
+  },
+  plan: {
+    allowed: ['kind', 'text', 'basis', 'quote'],
+    neutralCross: ['heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief', 'debtKind', 'role', 'counterparty', 'status'],
+  },
+  doing: {
+    allowed: ['kind', 'text', 'basis', 'quote'],
+    neutralCross: ['heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief', 'debtKind', 'role', 'counterparty', 'status'],
+  },
+  saying: {
+    allowed: ['kind', 'text', 'basis', 'quote', 'heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief'],
+    neutralCross: ['debtKind', 'role', 'counterparty', 'status'],
+  },
+  obligation: {
+    allowed: ['kind', 'text', 'basis', 'quote', 'debtKind', 'role', 'counterparty', 'status'],
+    neutralCross: ['heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief'],
+  },
+  unknown: {
+    allowed: ['kind', 'text', 'basis'],
+    neutralCross: ['heard', 'origin', 'sourceKnown', 'meaningKnown', 'belief', 'debtKind', 'role', 'counterparty', 'status'],
+  },
+};
+
+const ENTRY_PERSON_DECLARED_FIELDS: ReadonlySet<string> = new Set(['name', 'life']);
+const ENTRY_REACH_DECLARED_FIELDS: ReadonlySet<string> = new Set(['from', 'to', 'sight', 'hearing']);
+
 type EntryFailureCode =
   | 'entry_scene_invalid'
   | 'entry_scene_stale'
@@ -224,6 +303,106 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function isEmptyPlaceholderArgument(field: string, value: unknown): boolean {
+  switch (EMPTY_PLACEHOLDER_ARGUMENT_TYPES[field]) {
+    case 'string':
+      return value === '';
+    case 'array':
+      return Array.isArray(value) && value.length === 0;
+    default:
+      return false;
+  }
+}
+
+/**
+ * 逐动作执行原边界：未知键仍按参数错拒绝；已声明但属于其他动作的字段，只放行
+ * 精确空串/空数组的占位，并在进入该动作前剔除；任何非空、错型或歧义值直接拒绝。
+ */
+function normalizeEntryActionArguments(
+  action: EntrySceneAction,
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  const allowed = ACTION_KEYS[action];
+  const unknown = Object.keys(input).filter(key => !ENTRY_ARGUMENT_KEYS.has(key));
+  if (unknown.length > 0) {
+    throw new ToolArgsError(`${action} 不接受额外参数；资料、人物、授权、版本与选择由本工具流程或作者问答决定`);
+  }
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (allowed.has(key)) {
+      normalized[key] = value;
+      continue;
+    }
+    if (!isEmptyPlaceholderArgument(key, value)) {
+      throw new ToolArgsError(`${action} 不接受非空的 ${key} 参数；该字段只属于其他动作，不能静默忽略`);
+    }
+  }
+  return normalized;
+}
+
+function normalizeEntryLifeItem(value: unknown, personNumber: number, itemNumber: number): unknown {
+  const item = asRecord(value);
+  if (item === undefined) return value;
+  if (Object.keys(item).some(key => !ENTRY_LIFE_DECLARED_FIELD_SET.has(key))) {
+    throw new ToolArgsError(`第 ${String(personNumber)} 位人物第 ${String(itemNumber)} 条 life 含有未声明的额外字段；未确认、未派发`);
+  }
+  const kind = item.kind;
+  const compat = typeof kind === 'string' && Object.hasOwn(ENTRY_LIFE_COMPAT, kind)
+    ? ENTRY_LIFE_COMPAT[kind]
+    : undefined;
+  if (compat !== undefined) {
+    const neutralScaffold = compat.neutralCross.every(field =>
+      Object.hasOwn(item, field) && Object.is(item[field], ENTRY_LIFE_NEUTRAL_CROSS_FIELDS[field]));
+    const quotePlaceholderOk = compat.allowed.includes('quote')
+      || item.quote === undefined || item.quote === '';
+    if (neutralScaffold && quotePlaceholderOk) {
+      const normalized: Record<string, unknown> = {};
+      for (const field of compat.allowed) {
+        if (!Object.hasOwn(item, field)) continue;
+        if (field === 'quote' && item[field] === '') continue;
+        normalized[field] = item[field];
+      }
+      return normalized;
+    }
+  }
+  // 不完全匹配中性全字段模板时，只把精确空的可选 quote 当缺省；其余跨类字段仍走
+  // 原有严格领域校验，不能借兼容吞掉单个跨类字段或含实义值。
+  if (item.quote === '') {
+    const { quote: _emptyQuote, ...rest } = item;
+    return rest;
+  }
+  return item;
+}
+
+function normalizeEntryBriefArguments(raw: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(raw.people)) return raw;
+  const people = raw.people.map((person, personIndex) => {
+    const record = asRecord(person);
+    if (record === undefined) return person;
+    if (Object.keys(record).some(key => !ENTRY_PERSON_DECLARED_FIELDS.has(key))) {
+      throw new ToolArgsError(`第 ${String(personIndex + 1)} 位人物含有未声明的额外字段；未确认、未派发`);
+    }
+    if (!Array.isArray(record.life)) return { ...record };
+    return {
+      ...record,
+      life: record.life.map((item, itemIndex) =>
+        normalizeEntryLifeItem(item, personIndex + 1, itemIndex + 1)),
+    };
+  });
+  const normalized: Record<string, unknown> = { ...raw, people };
+  if (Array.isArray(raw.reach)) {
+    normalized.reach = raw.reach.map((row, index) => {
+      const record = asRecord(row);
+      if (record === undefined) return row;
+      if (Object.keys(record).some(key => !ENTRY_REACH_DECLARED_FIELDS.has(key))) {
+        throw new ToolArgsError(`reach 第 ${String(index + 1)} 行含有未声明的额外字段；未确认、未派发`);
+      }
+      return { ...record };
+    });
+  }
+  return normalized;
 }
 
 function sha256(text: string): string {
@@ -573,6 +752,9 @@ function parseChanges(value: unknown): EntryChangeInput[] {
       reach = raw.reach.map((row: unknown, at: number): EntryReachView => {
         const value = asRecord(row);
         if (value === undefined) throw new ToolArgsError(`changes[${String(index)}].reach[${String(at)}] 必须是对象`);
+        if (Object.keys(value).some(key => !ENTRY_REACH_DECLARED_FIELDS.has(key))) {
+          throw new ToolArgsError(`changes[${String(index)}].reach[${String(at)}] 只接受 from、to、sight、hearing`);
+        }
         const from = value.from;
         const to = value.to;
         const sight = value.sight;
@@ -1218,7 +1400,7 @@ export function createEntrySceneTool(
       if (Object.hasOwn(parsed, key)) briefRaw[key] = parsed[key];
     }
     if (Object.hasOwn(parsed, 'reach')) briefRaw.reach = parsed.reach;
-    const validated = validateEntryBrief(briefRaw);
+    const validated = validateEntryBrief(normalizeEntryBriefArguments(briefRaw));
     if (!validated.ok) return domainFailure(validated.code, validated.message);
     const brief = validated.value;
     if (brief.people.length === 0 || brief.people.length > 8) {
@@ -1884,17 +2066,13 @@ export function createEntrySceneTool(
       render: (_args, value) => renderEntryScene(value),
     },
     async execute(args, exec) {
-      const parsed = structuredClone(argsRecord(args));
-      const actionRaw = requiredString(parsed, 'action');
+      const requestArgs = structuredClone(argsRecord(args));
+      const actionRaw = requiredString(requestArgs, 'action');
       if (!(ENTRY_SCENE_ACTIONS as readonly string[]).includes(actionRaw)) {
         throw new ToolArgsError('action 只能是 propose、rehearse、respond 或 discard');
       }
       const action = actionRaw as EntrySceneAction;
-      const allowed = ACTION_KEYS[action];
-      const extra = Object.keys(parsed).filter(key => !allowed.has(key));
-      if (extra.length > 0) {
-        throw new ToolArgsError(`${action} 不接受额外参数；资料、人物、授权、版本与选择由本工具流程或作者问答决定`);
-      }
+      const parsed = normalizeEntryActionArguments(action, requestArgs);
       const projectInput = optionalString(parsed, 'projectDir');
       const normalized = normalizeProjectDir(projectInput);
       if (!normalized.ok) return toJson(failure('entry_scene_invalid', '项目目录不合法'));
@@ -1916,7 +2094,7 @@ export function createEntrySceneTool(
       }
       dropStatesOutside(agent.session.id, cwd);
       const actionKey = JSON.stringify([agent.session.id, exec.callId]);
-      const fingerprint = sha256(JSON.stringify([cwd, projectDir, parsed]));
+      const fingerprint = sha256(JSON.stringify([cwd, projectDir, requestArgs]));
       const pending = inFlight.get(actionKey);
       if (pending !== undefined) {
         if (pending.fingerprint !== fingerprint) return toJson(failure('entry_scene_conflict', '同一调用号不能提交不同请求'));
