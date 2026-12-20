@@ -41,6 +41,7 @@ import {
 import { normalizeDraftText } from '../../domain/continuation.js';
 import { normalizeProjectDir, normalizeRelativePath } from '../../domain/project.js';
 import type {
+  Code,
   Edition,
   Result,
 } from '../../domain/series-contract.js';
@@ -287,6 +288,16 @@ interface EntryState {
   phase: 'proposed' | 'rehearsed' | 'responded' | 'failed';
   attemptedRehearse: boolean;
   attemptedRespond: boolean;
+  /**
+   * 第二拍已消耗的派发事实（第一拍此前累计 + 那次第二拍新增）。
+   * 被拒后 beat 会清空，但再次 respond 的冲突说明仍要能报出已耗事实，不能全报 0。
+   */
+  spentNext: {
+    readonly before: DispatchCounts;
+    readonly delta: DispatchCounts;
+    /** 那次尝试落定后的真实累计快照（失败清空 beat 后仍可准确分第一拍/此前第二拍/本场累计）。 */
+    readonly total: DispatchCounts;
+  } | null;
   beat: BeatRuntime | null;
 }
 
@@ -309,6 +320,20 @@ export interface EntrySceneToolOptions {
   readonly openingHasDraft?: (scope: OpeningScope) => boolean;
 }
 
+/** freeze bridge 内部可用的失败分因（普通数据）；不得进入最终 freeze 工具结果。 */
+export type EntryCarryFailureReason =
+  | 'quote_missing'
+  | 'quote_multiple'
+  | 'ref_unavailable'
+  | 'no_source'
+  | 'stale'
+  | 'ambiguous_state'
+  | 'slice_mismatch';
+
+export type EntryCarryResult =
+  | { readonly ok: true; readonly value: readonly Carry[] }
+  | { readonly ok: false; readonly code: Code; readonly reason?: EntryCarryFailureReason };
+
 export interface EntrySceneToolRuntime {
   readonly tool: DshToolDefinition;
   /**
@@ -321,7 +346,7 @@ export interface EntrySceneToolRuntime {
     book: CurrentBook,
     text: string,
     refs: readonly string[],
-  ) => Promise<Result<readonly Carry[]> | undefined>;
+  ) => Promise<EntryCarryResult | undefined>;
   readonly dispose: () => void;
 }
 
@@ -670,6 +695,7 @@ function renderEntryScene(value: DshJsonValue): DshContentBlock[] {
     return renderLines([
       '本场人物试演第一拍已返回候选（候选不是已发生，不写入正文、正式状态或账本）。',
       ...(rows.length > 0 ? rows : ['（本拍没有可公开行）']),
+      ...renderForwardingGuide(result.forwarding),
       `本场 ${String(result.peopleCount ?? 0)} 人，最多 ${String(result.maxBeats ?? MAX_BEATS)} 拍，额外模型调用上限 ${String(result.maxCalls ?? 0)} 次；本场不能重抽，失败、超时、取消都不是人物沉默。`,
       ...(dispatch === undefined ? [] : [`调用事实：${dispatch}。`]),
       '主笔若要第二拍，只用 respond 明选第一拍候选，并只把本人实际可见/可听的部分转给实际接收者；未选候选不进入后续。由主笔取舍，不能逐句照抄当交稿。',
@@ -831,6 +857,332 @@ function cleanRetainable(value: readonly string[]): string[] {
   return out;
 }
 
+/* -------------------------------------------------------------------------- */
+/* C 线：第二拍前的转送边界摘要与拒绝归因（只读；不替代领域校验）              */
+/* -------------------------------------------------------------------------- */
+
+interface EntryForwardingChannels {
+  readonly heard: readonly string[];
+  readonly halfHeard: readonly string[];
+  readonly saw: readonly string[];
+}
+
+/**
+ * 第一拍回执里的非敏感转送参考：只按已公开的 outcome 与作者确认的 reach 列出
+ * “可达上限”，不是授权，也不替代第二拍领域校验；绝不包含候选原文、私念、依据或 ref
+ * （不含随机 ref，也让不同形状/重放的公开回执仍可逐字段比较）。
+ */
+interface EntryForwardingRow {
+  readonly actor: string;
+  readonly state: VisibleRow['state'];
+  readonly outcome?: 'speak' | 'act' | 'propose';
+  readonly canSelect: boolean;
+  readonly canRetainAfterRespond: boolean;
+  readonly channels: EntryForwardingChannels;
+  readonly note: string;
+}
+
+function forwardingTargets(names: readonly string[]): string {
+  return names.length > 0 ? names.join('、') : '（无）';
+}
+
+function buildForwarding(rows: readonly VisibleRow[], reach: readonly EntryReachView[]): EntryForwardingRow[] {
+  const out: EntryForwardingRow[] = [];
+  for (const row of rows) {
+    const state = row.state;
+    const outcome = row.outcome;
+    if (state === 'candidate' && typeof row.ref === 'string'
+      && (outcome === 'speak' || outcome === 'act' || outcome === 'propose')) {
+      const outbound = reach.filter(item => item.from === row.actor);
+      if (outcome === 'speak') {
+        const text = typeof row.text === 'string' ? row.text : '';
+        // 半听必须是非空、连续且短于整句的片段：单字台词（text.length <= 1）没有任何合法半听片段。
+        const heard = text.length > 0 ? outbound.filter(item => item.hearing === 'clear').map(item => item.to) : [];
+        const halfHeard = text.length > 1
+          ? outbound.filter(item => item.hearing === 'partial' || item.hearing === 'clear').map(item => item.to)
+          : [];
+        const hasAction = typeof row.actionText === 'string' && row.actionText.length > 0;
+        const saw = hasAction ? outbound.filter(item => item.sight === true).map(item => item.to) : [];
+        out.push({
+          actor: row.actor, state, outcome,
+          canSelect: true, canRetainAfterRespond: true,
+          channels: { heard, halfHeard, saw },
+          note: [
+            `发言：可 heard→${forwardingTargets(heard)}（须整句原文，可认源）`,
+            `可 half_heard→${forwardingTargets(halfHeard)}（须原句连续、非空且短于整句；单字台词没有合法半听片段；不可认源）`,
+            hasAction
+              ? `有同刻动作，可 saw→${forwardingTargets(saw)}（须动作原文的连续片段）`
+              : '没有同刻动作，不能按 saw 转送',
+          ].join('；') + '。以上只是可达上限，最终仍以领域校验为准。',
+        });
+        continue;
+      }
+      if (outcome === 'act') {
+        const saw = outbound.filter(item => item.sight === true).map(item => item.to);
+        out.push({
+          actor: row.actor, state, outcome,
+          canSelect: true, canRetainAfterRespond: true,
+          channels: { heard: [], halfHeard: [], saw },
+          note: `动作：仅可 saw→${forwardingTargets(saw)} 转送（须动作原文的连续片段，可认源）；动作不是发言，不能按 heard 或 half_heard 转送。以上只是可达上限，最终仍以领域校验为准。`,
+        });
+        continue;
+      }
+      out.push({
+        actor: row.actor, state, outcome,
+        canSelect: true, canRetainAfterRespond: false,
+        channels: { heard: [], halfHeard: [], saw: [] },
+        note: '仅提议，不是已说出口：可明选/可留作主笔思考，但 channels 全空，不能按 heard 当已说转送，也不能按 half_heard 或 saw 转送；可列入 selected，但不会进入可保留 ref（retainable）。',
+      });
+      continue;
+    }
+    let note: string;
+    if (state === 'silent') note = '沉默（不是失败）；没有候选 ref，不可明选或转送。';
+    else if (state === 'failed') note = '失败（不是沉默）；没有候选 ref，不可明选或转送。';
+    else if (state === 'timeout') note = '超时（不是沉默）；没有候选 ref，不可明选或转送。';
+    else if (state === 'cancelled') note = '已取消（不是沉默）；没有候选 ref，不可明选或转送。';
+    else if (state === 'unverified') note = '未核实（不是沉默，也没有候选）；不可明选或转送。';
+    else note = '没有可用的候选 ref，不可明选或转送。';
+    out.push({
+      actor: row.actor, state,
+      ...(outcome === undefined ? {} : { outcome }),
+      canSelect: false, canRetainAfterRespond: false,
+      channels: { heard: [], halfHeard: [], saw: [] },
+      note,
+    });
+  }
+  return out;
+}
+
+function renderForwardingGuide(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0) return [];
+  const lines: string[] = ['第二拍转送参考（按第一拍 outcome 与作者确认的可达；只是可达上限，不是授权，实际仍由领域校验并以第二拍实收回执为准）：'];
+  for (const raw of value) {
+    const item = asRecord(raw);
+    if (item === undefined) continue;
+    const actor = typeof item.actor === 'string' ? item.actor : '';
+    const outcome = typeof item.outcome === 'string' ? item.outcome : '';
+    const note = typeof item.note === 'string' ? item.note : '';
+    if (actor.length === 0 || note.length === 0) continue;
+    lines.push(`- ${actor}${outcome.length > 0 ? `（${outcome}）` : ''}：${note}`);
+  }
+  if (lines.length <= 1) return [];
+  lines.push('canSelect/canRetainAfterRespond 只是上限：明选且第二拍确有真实请求后才可能进入可保留 ref（retainable），仍以实际回执为准。同次 changes 只改变化后处境，不追认本拍转送；每个收件人只按实收获得材料。第二拍被拒会整拍作废并消耗本场机会，不重抽、不自动删项补送、不把提议改写成发言。');
+  return lines;
+}
+
+interface NextRejectionInput {
+  readonly domainCode: string;
+  readonly selected: readonly string[];
+  readonly deliveries: readonly Forward[];
+  readonly changes: readonly EntryChangeInput[];
+  readonly rows: readonly VisibleRow[];
+  readonly brief: EntryBriefView;
+}
+
+interface NextRejectionFinding {
+  readonly code: EntryFailureCode;
+  readonly reason: string;
+}
+
+/**
+ * 只读扫描第一拍转送的校验顺序：仅在领域 next 已拒绝后用来辨别“明确把 propose 当已说”。
+ * 不决定放行、不改变领域返回；除已确认的 propose 误送外，其余原因一律只给安全概括。
+ */
+function scanFirstTransferFailure(
+  selected: readonly string[],
+  deliveries: readonly Forward[],
+  rows: readonly VisibleRow[],
+  brief: EntryBriefView,
+): { readonly rejected: boolean; readonly proposeActor: string | null } {
+  const candidates = new Map<string, VisibleRow>();
+  for (const row of rows) {
+    if (row.state === 'candidate' && typeof row.ref === 'string') candidates.set(row.ref, row);
+  }
+  const people = new Set(brief.people.map(person => person.name));
+  const selectedSet = new Set<string>();
+  for (const ref of selected) {
+    if (typeof ref !== 'string' || ref.length === 0 || selectedSet.has(ref) || !candidates.has(ref)) {
+      return { rejected: true, proposeActor: null };
+    }
+    selectedSet.add(ref);
+  }
+  const routes = new Set<string>();
+  for (const delivery of deliveries) {
+    const source = candidates.get(delivery.ref);
+    if (source === undefined || !selectedSet.has(delivery.ref)) return { rejected: true, proposeActor: null };
+    if (!people.has(delivery.to)) return { rejected: true, proposeActor: null };
+    const outcome = source.outcome;
+    // 领域在 outcome 类型之前已核过明选/收件人；到这里才可确认是“propose 被当成外显”。
+    if (outcome === 'propose') return { rejected: true, proposeActor: source.actor };
+    if (outcome !== 'speak' && outcome !== 'act') return { rejected: true, proposeActor: null };
+    const from = source.actor;
+    if (from === delivery.to) return { rejected: true, proposeActor: null };
+    const reach = brief.reach.find(item => item.from === from && item.to === delivery.to);
+    if (reach === undefined) return { rejected: true, proposeActor: null };
+    if (delivery.channel === 'heard') {
+      if (outcome !== 'speak' || reach.hearing !== 'clear' || delivery.fragment !== source.text) {
+        return { rejected: true, proposeActor: null };
+      }
+    } else if (delivery.channel === 'half_heard') {
+      const text = source.text ?? '';
+      if (outcome !== 'speak' || (reach.hearing !== 'partial' && reach.hearing !== 'clear')
+        || delivery.fragment.length >= text.length || !text.includes(delivery.fragment)
+        || delivery.recognized === true) {
+        return { rejected: true, proposeActor: null };
+      }
+    } else if (delivery.channel === 'saw') {
+      const action = outcome === 'act' ? source.text : source.actionText;
+      if (typeof action !== 'string' || action.length === 0 || reach.sight !== true
+        || !action.includes(delivery.fragment)) {
+        return { rejected: true, proposeActor: null };
+      }
+    } else {
+      return { rejected: true, proposeActor: null };
+    }
+    const routeKey = `${delivery.ref}\u0000${delivery.to}\u0000${delivery.channel === 'saw' ? 'action' : 'speech'}`;
+    if (routes.has(routeKey)) return { rejected: true, proposeActor: null };
+    routes.add(routeKey);
+  }
+  return { rejected: false, proposeActor: null };
+}
+
+function diagnoseNextRejection(input: NextRejectionInput): NextRejectionFinding {
+  const { domainCode, selected, deliveries, changes, rows, brief } = input;
+  if (domainCode === 'stale') {
+    return {
+      code: 'entry_scene_stale',
+      reason: '第二拍执行前复核发现资料、书位或工作区已变化；未进入第二拍，旧候选与旧授权失效。',
+    };
+  }
+  if (domainCode === 'unavailable') {
+    return {
+      code: 'entry_scene_unavailable',
+      reason: '第二拍执行前无法核实本场状态（运行端或书位暂不可用）；未进入第二拍，未保留任何候选或实收。',
+    };
+  }
+  if (domainCode === 'conflict') {
+    return {
+      code: 'entry_scene_conflict',
+      reason: '第二拍声明的现场变化与本场状态或作者保留事项冲突（例如同一人重复变化，或 noticedBy 缺少独立看全与认出的依据）；整拍拒绝。',
+    };
+  }
+  const scan = scanFirstTransferFailure(selected, deliveries, rows, brief);
+  if (scan.proposeActor !== null) {
+    return {
+      code: 'entry_scene_invalid',
+      reason: `候选类型不可转送：候选“${scan.proposeActor}”只是提议（outcome=propose），不是已说出口；不能按 heard 当已说转送，也不能按 half_heard 或 saw 转送，不能改写成 speak。整批未发送。`,
+    };
+  }
+  if (domainCode === 'limit') {
+    return { code: 'entry_scene_invalid', reason: '第二拍的明选、转送或变化条目超过本场上限；整拍拒绝。' };
+  }
+  if (changes.length > 0 && !scan.rejected) {
+    return {
+      code: 'entry_scene_invalid',
+      reason: '现场变化声明（changes）不满足本场校验（例如未明选的 ref、actor 不符、候选只是提议或没有同刻动作、noticedBy 没看全并认出、字段或可达形状不合法）；整拍拒绝。',
+    };
+  }
+  return {
+    code: 'entry_scene_invalid',
+    reason: '候选、来源、可达或字段不满足本场转送校验（例如未明选、动作被当作 heard、听不清却用 heard 整句、半听补全或认源、saw 片段不在动作原文、收件人不在本场或同一路线重复）；整拍拒绝。',
+  };
+}
+
+/**
+ * 首次第二拍（或仅第一拍）沿用的调用事实：保留 `本场第一拍累计：…；本次第二拍新增…` 旧串，
+ * 并把落定后的真实总数写作 `本场累计`（无快照时不得以 0 冒充总量）。
+ */
+function nextDispatchLedger(before: DispatchCounts, delta: DispatchCounts, total?: DispatchCounts): string {
+  const zero = isZeroDispatchCounts(delta);
+  const totalPart = total === undefined ? '' : `本场累计：${dispatchSummary(total)}；`;
+  if (zero) {
+    return `本场第一拍累计：${dispatchSummary(before)}；本次第二拍新增 0 次（进入本地运行端 0 次、宿主演员启动 0 次、未发送第二拍请求）；${totalPart}实际计费未知。`;
+  }
+  return `本场第一拍累计：${dispatchSummary(before)}；本次第二拍新增：${dispatchSummary(delta)}；${totalPart}`;
+}
+
+function isZeroDispatchCounts(counts: DispatchCounts): boolean {
+  return counts.runtimeEntered === 0 && counts.hostStartAttempts === 0
+    && counts.hostStarted === 0 && counts.hostStartUnknown === 0;
+}
+
+/** 已记录的分拍快照；null 表示该拍从未实际尝试（不是 0 次），用于避免反推。 */
+interface EntryCountSnapshot {
+  readonly first: DispatchCounts | null;
+  readonly second: DispatchCounts | null;
+  readonly total: DispatchCounts | null;
+}
+
+const UNKNOWN_LEGACY_COUNTS_NOTE =
+  '本场累计：未知（没有可用的派发快照）；第一拍：未知；此前第二拍：未知；本次第二拍新增 0 次（未进入本地运行端、未发送第二拍请求）；实际计费未知。';
+
+/**
+ * 两拍成功后再次 respond/rehearse 的分拍文案：本场累计≠第一拍累计。
+ * 全部来自已记录快照（第一拍、此前第二拍、累计）；任何一项缺失或 state 已丢弃时只报未知。
+ */
+function splitZeroDeltaNote(snapshot: EntryCountSnapshot | null): string {
+  if (snapshot === null || snapshot.first === null || snapshot.second === null || snapshot.total === null) {
+    return '本场累计：未知（没有可用的派发快照）；第一拍：未知；此前第二拍：未知；本次新增 0 次（未进入本地运行端、未发送第二拍请求）；实际计费未知。';
+  }
+  return `本场累计：${dispatchSummary(snapshot.total)}；第一拍：${dispatchSummary(snapshot.first)}；此前第二拍：${dispatchSummary(snapshot.second)}；本次新增 0 次（未进入本地运行端、未发送第二拍请求）；实际计费未知。`;
+}
+
+/** 首拍/首次第二拍沿用的旧口径；总量另以“本场累计”给出，未尝试第二拍明说，不用 0 反推。 */
+function legacyCountsNote(snapshot: EntryCountSnapshot | null): string {
+  if (snapshot === null || snapshot.first === null || snapshot.total === null) return UNKNOWN_LEGACY_COUNTS_NOTE;
+  const delta = snapshot.second ?? ZERO_DISPATCH_COUNTS;
+  const base = nextDispatchLedger(snapshot.first, delta, snapshot.total);
+  return snapshot.second === null ? `${base}此前第二拍：未尝试。` : `${base}此前第二拍：${dispatchSummary(snapshot.second)}。`;
+}
+
+/** 第二拍是否真的进入过运行端或产生过宿主启动事实；仅“尝试后零派发”不算。 */
+function hasPriorSecondDispatch(snapshot: EntryCountSnapshot | null): boolean {
+  return snapshot !== null && snapshot.second !== null && !isZeroDispatchCounts(snapshot.second);
+}
+
+/**
+ * 已经发生过的第二拍（含失败后重提）：之前的增量只能归历史，本次新增必须是 0。
+ * 只有从未有第二拍派发（spentNext.delta 全 0）时才沿用旧的“第一拍累计 + 本次0”口径。
+ */
+function retryCountsNote(snapshot: EntryCountSnapshot | null): string {
+  return hasPriorSecondDispatch(snapshot) ? splitZeroDeltaNote(snapshot) : legacyCountsNote(snapshot);
+}
+
+/**
+ * 已进入运行端的失败限定：按真实快照区分只进本地、启动尝试未确认、已确认启动与未知。
+ * 只进本地时绝不声称有启动证据或可能已被演员读到；有未知项也不反推为 0。
+ * 只用生产口径“运行端/演员运行端”，不写测试环境话术。
+ */
+function inFlightNote(delta: DispatchCounts): string {
+  const { runtimeEntered, hostStartAttempts, hostStarted, hostStartUnknown } = delta;
+  if (isZeroDispatchCounts(delta)) return '';
+  const head = `第二拍已进入本地运行端 ${String(runtimeEntered)} 次`;
+  if (hostStarted > 0) {
+    const unknownPart = hostStartUnknown > 0 ? `，另有 ${String(hostStartUnknown)} 次无法确认` : '';
+    return `${head}（记录到的宿主启动尝试 ${String(hostStartAttempts)} 次、已确认启动 ${String(hostStarted)} 次${unknownPart}）；已有确认启动为证，转送内容可能已被演员运行端读到，但不得把已启动写成必然送达、角色知情、结果可用或已扣费。`;
+  }
+  if (hostStartAttempts > 0 || hostStartUnknown > 0) {
+    const known = hostStartAttempts > 0
+      ? `记录到的宿主启动尝试 ${String(hostStartAttempts)} 次、已确认启动 0 次`
+      : '已确认启动 0 次';
+    const unknownPart = hostStartUnknown > 0 ? `，另有 ${String(hostStartUnknown)} 次无法确认` : '';
+    const noInfer = hostStartUnknown > 0 ? '不能把无法确认反推为未尝试或 0 次；' : '';
+    return `${head}（${known}${unknownPart}）；尚无已确认启动；${noInfer}不能断言未发送，也不能断言已启动、已送达或任何演员已读到转送内容；不得写成必然送达、角色知情、结果可用或已扣费。`;
+  }
+  return `${head}（记录到的宿主启动尝试 0 次、已确认启动 0 次）；只有本地运行端进入，还没有任何宿主启动尝试，也没有已确认启动；尚未向宿主发出启动请求，不能认定已发送、已送达或任何演员已读到转送内容；整批作废，不保留候选或实收。`;
+}
+
+/** 只给与“保留依据”相关的旧安全码附 reason；invalid/limit/scope/unavailable 保持原 Result 形状。 */
+function carryReasonForCode(code: Code): EntryCarryFailureReason | undefined {
+  switch (code) {
+    case 'missing': return 'quote_missing';
+    case 'conflict': return 'quote_multiple';
+    case 'blocked': return 'ref_unavailable';
+    case 'stale': return 'stale';
+    default: return undefined;
+  }
+}
+
 export function createEntrySceneTool(
   ctx: DshHostContext,
   options: EntrySceneToolOptions,
@@ -872,6 +1224,25 @@ export function createEntrySceneTool(
     hostStarted: Math.max(0, after.hostStarted - before.hostStarted),
     hostStartUnknown: Math.max(0, after.hostStartUnknown - before.hostStartUnknown),
   });
+
+  /**
+   * 只读已记录快照：第二拍尝试过（成功或失败）用 spentNext 的第一拍/次拍/累计；
+   * 仅第一拍完成时用当前 beat 的实际计数；其余（未尝试、首拍失败、state 已丢）为未知。
+   */
+  const countsSnapshotOf = (state: EntryState): EntryCountSnapshot => {
+    if (state.spentNext !== null) {
+      return {
+        first: state.spentNext.before,
+        second: state.spentNext.delta,
+        total: state.spentNext.total,
+      };
+    }
+    if (state.beat !== null) {
+      const first = countsOfBeat(state.beat);
+      return { first, second: null, total: first };
+    }
+    return { first: null, second: null, total: null };
+  };
 
   const dropState = (state: EntryState): void => {
     closeState(state);
@@ -1568,6 +1939,7 @@ export function createEntrySceneTool(
       phase: 'proposed',
       attemptedRehearse: false,
       attemptedRespond: false,
+      spentNext: null,
       beat: null,
     };
     states.set(nextScope.key, state);
@@ -1655,29 +2027,49 @@ export function createEntrySceneTool(
     const state = states.get(scope.key);
     if (state === undefined || state.scope.mode !== scope.mode) {
       if (state !== undefined) {
-        const counts = countsOfBeat(state.beat);
+        const snapshot = countsSnapshotOf(state);
+        const dispatched = dispatchedOf(state.beat);
+        const note = retryCountsNote(snapshot);
         dropState(state);
-        const prior = counts.runtimeEntered > 0 ? `；本场此前${dispatchSummary(counts)}` : '';
-        return failure('entry_scene_stale', `当前没有仍有效的本场入场提案；请先 propose，等作者确认后再 rehearse${prior}`, counts.hostStarted);
+        return failure(
+          'entry_scene_stale',
+          `当前没有仍有效的本场入场提案；请先 propose，等作者确认后再 rehearse；${note}`,
+          dispatched,
+        );
       }
-      return failure('entry_scene_stale', '当前没有仍有效的本场入场提案；请先 propose，等作者确认后再 rehearse');
+      return failure(
+        'entry_scene_stale',
+        '当前没有仍有效的本场入场提案；请先 propose，等作者确认后再 rehearse；本场累计：未知（旧场状态已丢弃，不能反推）；第一拍：未知；此前第二拍：未知；本次新增 0 次（未调用演员）；实际计费未知',
+      );
     }
     if (scope.mode === 'continuation' && !isDeepStrictEqual(state.book, scope.book)) {
-      const counts = countsOfBeat(state.beat);
+      const snapshot = countsSnapshotOf(state);
+      const dispatched = dispatchedOf(state.beat);
+      const note = retryCountsNote(snapshot);
       dropState(state);
-      const prior = counts.runtimeEntered > 0 ? `；本场此前${dispatchSummary(counts)}` : '';
-      return failure('entry_scene_stale', `当前书位已经变化；旧入场提案与旧授权失效，请重新向作者确认本场${prior}`, counts.hostStarted);
+      return failure(
+        'entry_scene_stale',
+        `当前书位已经变化；旧入场提案与旧授权失效，请重新向作者确认本场；${note}`,
+        dispatched,
+      );
     }
     if (!(await stateLive(state, runtime, exec, true))) {
-      const counts = countsOfBeat(state.beat);
+      const snapshot = countsSnapshotOf(state);
+      const dispatched = dispatchedOf(state.beat);
+      const note = retryCountsNote(snapshot);
       dropState(state);
-      const prior = counts.runtimeEntered > 0 ? `；本场此前${dispatchSummary(counts)}` : '';
-      return failure('entry_scene_stale', `本场提案、资料、书位或工作区已变化；旧授权与旧候选失效，请重新向作者确认${prior}`, counts.hostStarted);
+      return failure(
+        'entry_scene_stale',
+        `本场提案、资料、书位或工作区已变化；旧授权与旧候选失效，请重新向作者确认；${note}`,
+        dispatched,
+      );
     }
     state.exec = exec;
     if (state.attemptedRehearse || state.beat !== null || state.phase !== 'proposed') {
+      const snapshot = countsSnapshotOf(state);
+      const note = `；已耗事实：${retryCountsNote(snapshot)}`;
       return withDispatched(
-        failure('entry_scene_conflict', '本场演员第一拍已经派发或本场已结束；每场不能重抽或重复派发。要重来须重新 propose 并重新取得作者确认'),
+        failure('entry_scene_conflict', `本场演员第一拍已经派发或本场已结束；每场不能重抽或重复派发。要重来须重新 propose 并重新取得作者确认${note}`),
         dispatchedOf(state.beat),
       );
     }
@@ -1771,6 +2163,7 @@ export function createEntrySceneTool(
       briefId: state.briefId,
       rows: beat.rows,
       retainable: beat.retainable,
+      forwarding: buildForwarding(beat.rows, state.brief.reach),
       peopleCount,
       maxBeats: MAX_BEATS,
       maxCalls,
@@ -1795,43 +2188,74 @@ export function createEntrySceneTool(
     const state = states.get(scope.key);
     if (state === undefined || state.scope.mode !== scope.mode) {
       if (state !== undefined) {
-        const counts = countsOfBeat(state.beat);
+        const snapshot = countsSnapshotOf(state);
+        const dispatched = dispatchedOf(state.beat);
+        const note = retryCountsNote(snapshot);
         dropState(state);
-        const prior = counts.runtimeEntered > 0 ? `；本场此前${dispatchSummary(counts)}` : '';
-        return failure('entry_scene_stale', `当前没有仍有效的本场人物试演；请先 propose → rehearse${prior}`, counts.hostStarted);
+        return failure(
+          'entry_scene_stale',
+          `当前没有仍有效的本场人物试演；请先 propose → rehearse；${note}`,
+          dispatched,
+        );
       }
-      return failure('entry_scene_stale', '当前没有仍有效的本场人物试演；请先 propose → rehearse');
-    }
-    if (scope.mode === 'continuation' && !isDeepStrictEqual(state.book, scope.book)) {
-      const counts = countsOfBeat(state.beat);
-      dropState(state);
-      const prior = counts.runtimeEntered > 0 ? `；本场此前${dispatchSummary(counts)}` : '';
-      return failure('entry_scene_stale', `当前书位已经变化；旧候选与旧授权失效，请重新向作者确认本场${prior}`, counts.hostStarted);
-    }
-    if (!(await stateLive(state, runtime, exec, true))) {
-      const counts = countsOfBeat(state.beat);
-      dropState(state);
-      const prior = counts.runtimeEntered > 0 ? `；本场此前${dispatchSummary(counts)}` : '';
       return failure(
         'entry_scene_stale',
-        `本场资料、书位或工作区已变化；旧授权与旧候选失效；本次未新增派发${prior}`,
-        counts.hostStarted,
+        `当前没有仍有效的本场人物试演；请先 propose → rehearse；${UNKNOWN_LEGACY_COUNTS_NOTE}`,
+      );
+    }
+    if (scope.mode === 'continuation' && !isDeepStrictEqual(state.book, scope.book)) {
+      const snapshot = countsSnapshotOf(state);
+      const dispatched = dispatchedOf(state.beat);
+      const note = retryCountsNote(snapshot);
+      dropState(state);
+      return failure(
+        'entry_scene_stale',
+        `当前书位已经变化；旧候选与旧授权失效，请重新向作者确认本场；${note}`,
+        dispatched,
+      );
+    }
+    if (!(await stateLive(state, runtime, exec, true))) {
+      const snapshot = countsSnapshotOf(state);
+      const dispatched = dispatchedOf(state.beat);
+      const note = retryCountsNote(snapshot);
+      dropState(state);
+      return failure(
+        'entry_scene_stale',
+        `本场资料、书位或工作区已变化；旧授权与旧候选失效；本次未新增派发；${note}`,
+        dispatched,
       );
     }
     state.exec = exec;
     const beat = state.beat;
     if (beat === null || state.phase !== 'rehearsed') {
       if (state.attemptedRespond || state.phase === 'responded') {
+        const snapshot = countsSnapshotOf(state);
+        const spent = state.spentNext === null
+          ? ''
+          : `；已耗事实：${retryCountsNote(snapshot)}`;
         return withDispatched(
-          failure('entry_scene_conflict', '本场第二拍已经尝试或完成；每场至多两拍，不能重抽'),
+          failure(
+            'entry_scene_conflict',
+            `本场第二拍已经尝试或完成（被拒也消耗机会）；每场至多两拍，不能重抽${spent}${spent === '' ? '；' : ''}这不是“主动不用第二拍”，本次未新增任何派发`,
+          ),
           dispatchedOf(state.beat),
         );
       }
-      return failure('entry_scene_stale', '本场没有仍可继续的第一拍候选；请先 rehearse，不能凭空开启第二拍');
+      return failure(
+        'entry_scene_stale',
+        `本场没有仍可继续的第一拍候选；请先 rehearse，不能凭空开启第二拍；${UNKNOWN_LEGACY_COUNTS_NOTE}`,
+      );
     }
     if (state.attemptedRespond || beat.phase !== 'rehearsed') {
+      const snapshot = countsSnapshotOf(state);
+      const spent = state.spentNext === null
+        ? ''
+        : `；已耗事实：${retryCountsNote(snapshot)}`;
       return withDispatched(
-        failure('entry_scene_conflict', '本场第二拍已经尝试或完成；每场至多两拍，不能重抽'),
+        failure(
+          'entry_scene_conflict',
+          `本场第二拍已经尝试或完成（被拒也消耗机会）；每场至多两拍，不能重抽${spent}${spent === '' ? '；' : ''}这不是“主动不用第二拍”`,
+        ),
         dispatchedOf(beat),
       );
     }
@@ -1840,6 +2264,7 @@ export function createEntrySceneTool(
     if (exec.signal.aborted) onAbort();
     else exec.signal.addEventListener('abort', onAbort, { once: true });
     const beforeNext = countsOfBeat(beat);
+    state.spentNext = { before: beforeNext, delta: { ...ZERO_DISPATCH_COUNTS }, total: beforeNext };
     let next: Result<{ readonly rows: readonly VisibleRow[]; readonly retainable: readonly string[] }>;
     try {
       next = changes.length > 0
@@ -1848,14 +2273,14 @@ export function createEntrySceneTool(
     } catch {
       const counts = countsOfBeat(beat);
       const thisCounts = deltaCounts(counts, beforeNext);
+      state.spentNext = { before: beforeNext, delta: thisCounts, total: counts };
       try { beat.detach(); } catch { /* noop */ }
       try { closeBeat(beat); } catch { /* noop */ }
       state.beat = null;
       state.phase = 'failed';
-      const info = thisCounts.runtimeEntered > 0 ? `${dispatchSummary(thisCounts)}；` : '';
       return failure(
         'entry_scene_unavailable',
-        `第二拍未得到可核结果；${info}结果不保留。不重抽、不冒充实收`,
+        `第二拍未得到可核结果；${nextDispatchLedger(beforeNext, thisCounts, counts)}${inFlightNote(thisCounts)}结果不保留。不补发、不重抽、不冒充实收`,
         counts.hostStarted,
       );
     } finally {
@@ -1865,27 +2290,53 @@ export function createEntrySceneTool(
       state.phase = 'failed';
       const counts = countsOfBeat(beat);
       const thisCounts = deltaCounts(counts, beforeNext);
+      state.spentNext = { before: beforeNext, delta: thisCounts, total: counts };
       dropState(state);
-      const info = thisCounts.runtimeEntered > 0 ? `${dispatchSummary(thisCounts)}；` : '';
-      return failure('entry_scene_declined', `操作已取消或状态已失效；${info}未保留第二拍候选`, counts.hostStarted);
+      return failure(
+        'entry_scene_declined',
+        `操作已取消或状态已失效；${nextDispatchLedger(beforeNext, thisCounts, counts)}${inFlightNote(thisCounts)}未保留第二拍候选；不补发、不重抽`,
+        counts.hostStarted,
+      );
     }
     if (!next.ok) {
       state.phase = 'failed';
       const counts = countsOfBeat(beat);
       const thisCounts = deltaCounts(counts, beforeNext);
+      state.spentNext = { before: beforeNext, delta: thisCounts, total: counts };
+      const rowsForDiagnosis = beat.rows;
       try { closeBeat(beat); } catch { /* noop */ }
       state.beat = null;
-      const info = thisCounts.runtimeEntered > 0 ? `${dispatchSummary(thisCounts)}；` : '';
-      const detail = next.code === 'conflict'
-        ? '第二拍新增投递内容与本场状态或作者保留事项冲突，未保留任何候选或实收，不重抽'
-        : thisCounts.runtimeEntered > 0
-          ? '迟到或在途结果整批作废，未保留任何候选或实收，不重抽'
-          : '未保留任何候选或实收，不重抽';
+      const attemptedThisBeat = thisCounts.runtimeEntered > 0 || thisCounts.hostStartAttempts > 0
+        || thisCounts.hostStarted > 0 || thisCounts.hostStartUnknown > 0;
+      let finding: NextRejectionFinding;
+      if (attemptedThisBeat) {
+        finding = {
+          code: mapCode(next.code),
+          reason: next.code === 'conflict'
+            ? '第二拍新增投递内容与本场状态或作者保留事项冲突；整拍拒绝。'
+            : next.code === 'unavailable'
+              ? '第二拍运行端或书位暂时不可用，未取得可核结果；不冒充实收。'
+              : next.code === 'stale'
+                ? '第二拍执行期间（在途或送达后复核）资料、书位或工作区已变化；整批在途结果作废，不冒充实收。'
+                : '第二拍派发未通过核验；整批在途结果作废，不冒充实收。',
+        };
+      } else {
+        finding = diagnoseNextRejection({
+          domainCode: next.code, selected, deliveries, changes,
+          rows: rowsForDiagnosis, brief: state.brief,
+        });
+      }
+      const message = [
+        '第二拍没有被核实：整拍拒绝，未保留任何候选或实收，不重抽。',
+        `原因：${finding.reason}`,
+        nextDispatchLedger(beforeNext, thisCounts, counts),
+        attemptedThisBeat
+          ? `这不是“主动不用第二拍”，也不是人物沉默或已实收；${inFlightNote(thisCounts)}不得写成已说出口、已被听见或已发生；整批作废、不补发、不重放、不重抽；不自动删掉错误项后补送其余项，也不把提议改写成发言。`
+          : '这不是“主动不用第二拍”，也不是人物沉默或已实收；没有转送任何一条，不得写成已说出口、已被听见或已发生；不自动删掉错误项后补送其余项，也不把提议改写成发言。',
+        '本场第二拍机会已消耗且不恢复；不补发、不重放成功、不重抽；被拒后再次 respond 只会被拒（已尝试、不能重抽）。不要原样重试或重抽；若确需另开一场，必须重新 propose 并由作者重新确认（另计授权与调用，不是恢复本场）。',
+      ].join('');
       return withDispatched(
-        mapCodeFailure(
-          next.code,
-          `第二拍没有被核实；${info}${detail}`,
-        ),
+        failure(finding.code, message),
         counts.hostStarted,
       );
     }
@@ -1893,12 +2344,21 @@ export function createEntrySceneTool(
     beat.retainable = cleanRetainable(next.value.retainable);
     beat.phase = 'responded';
     state.phase = 'responded';
+    const completedCounts = countsOfBeat(beat);
+    state.spentNext = {
+      before: beforeNext,
+      delta: deltaCounts(completedCounts, beforeNext),
+      total: completedCounts,
+    };
     if (!(await stateLive(state, runtime, exec, true))) {
       const counts = countsOfBeat(beat);
       const thisCounts = deltaCounts(counts, beforeNext);
       dropState(state);
-      const info = thisCounts.runtimeEntered > 0 ? `${dispatchSummary(thisCounts)}；` : '';
-      return failure('entry_scene_stale', `第二拍期间资料、书位或工作区已变化；${info}本拍候选全部作废`, counts.hostStarted);
+      return failure(
+        'entry_scene_stale',
+        `第二拍期间资料、书位或工作区已变化；${nextDispatchLedger(beforeNext, thisCounts, counts)}${inFlightNote(thisCounts)}本拍候选全部作废；不补发、不重抽`,
+        counts.hostStarted,
+      );
     }
     try { beat.detach(); } catch { /* noop */ }
     return {
@@ -1936,39 +2396,45 @@ export function createEntrySceneTool(
 
   const externalCarry: EntrySceneToolRuntime['externalCarry'] = async (exec, projectDirInput, book, text, refs) => {
     try {
-      if (disposed || exec.signal.aborted) return { ok: false, code: 'stale' };
+      if (disposed || exec.signal.aborted) return { ok: false, code: 'stale', reason: 'stale' };
       const normalized = normalizeProjectDir(projectDirInput);
       if (!normalized.ok) return undefined;
       const agent = exec.agent;
       if (agent === undefined) return undefined;
       const runtime = requireRuntime(ctx, exec);
       let cwd: string;
-      try { cwd = runtime.workingDirectory.get(agent.session); } catch { return { ok: false, code: 'stale' }; }
+      try { cwd = runtime.workingDirectory.get(agent.session); } catch { return { ok: false, code: 'stale', reason: 'stale' }; }
       dropStatesOutside(agent.session.id, cwd);
       const candidates = [...states.values()].filter(state =>
         state.scope.sessionId === agent.session.id && state.scope.projectDir === normalized.path
         && state.scope.cwd === cwd && state.scope.mode === 'continuation');
       if (candidates.length === 0) return undefined;
-      if (candidates.length > 1) return { ok: false, code: 'conflict' };
+      // 多个候选来源是歧义/多场并存，绝不能误报成“同句多处命中（quote_multiple）”。
+      if (candidates.length > 1) return { ok: false, code: 'conflict', reason: 'ambiguous_state' };
       const state = candidates[0];
       if (state === undefined) return undefined;
       if (!(await stateLive(state, runtime, exec, false))) {
         dropState(state);
-        return { ok: false, code: 'stale' };
+        return { ok: false, code: 'stale', reason: 'stale' };
       }
-      if (!isDeepStrictEqual(state.book, book)) return { ok: false, code: 'stale' };
-      if (state.phase !== 'responded' || state.beat === null) return { ok: false, code: 'blocked' };
+      if (!isDeepStrictEqual(state.book, book)) return { ok: false, code: 'stale', reason: 'stale' };
+      if (state.phase !== 'responded' || state.beat === null) {
+        return { ok: false, code: 'blocked', reason: 'no_source' };
+      }
       let result: Result<readonly Carry[]>;
       try {
         result = state.beat.session.carryFor(text, refs);
       } catch {
         return { ok: false, code: 'unavailable' };
       }
-      if (!result.ok) return result;
+      if (!result.ok) {
+        const reason = carryReasonForCode(result.code);
+        return reason === undefined ? result : { ok: false, code: result.code, reason };
+      }
       for (const item of result.value) {
         if (item.offset < 0 || item.offset + item.fragment.length > text.length
           || text.slice(item.offset, item.offset + item.fragment.length) !== item.fragment) {
-          return { ok: false, code: 'stale' };
+          return { ok: false, code: 'stale', reason: 'slice_mismatch' };
         }
       }
       return result;

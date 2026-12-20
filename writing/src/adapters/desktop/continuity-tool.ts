@@ -44,6 +44,7 @@ import { createChapterLine } from '../../application/series-chapter.js';
 import { createActorPresetManager, DEFAULT_ACTOR_PRESET } from './actor-preset.js';
 import { createNativeActorRuntime } from './actor-runtime.js';
 import { CHAPTER_TRIAL_TOOL, chapterPreviewMeta, installChapterTrialProjection } from './continuity-preview.js';
+import { normalizeContinuityStartArgs04 } from './continuity-args-04.js';
 import type {
   DshAgent,
   DshContentBlock,
@@ -134,6 +135,80 @@ const failure = (code: TrialErrorCode, message = CODE_MESSAGES[code]): TrialProg
 
 type ContinuityFailure = TrialProgressFailure;
 type ActionValue = ContinuityFailure | Record<string, unknown>;
+
+/**
+ * freeze(retain) 的失败原因直接写在普通、可枚举的 message 字符串里：宿主会要求
+ * 所有自有键都是可枚举字符串数据键，再对独立 JSON 副本深冻结后 render；不能靠
+ * Symbol、不可枚举属性或对象身份把原因带到 render。
+ */
+const CARRY_MISSING_MESSAGE =
+  '本稿找不到要保留的原句、同刻动作或已核实的实收片段（retain 引用的片段至少有一项未命中）；未冻结候选。'
+  + '若主笔决定不再保留该项，可把对应 ref 从 retain 去掉后，用同一正文重新 freeze，不必改回原句；'
+  + '系统不会自动删改 retain 或正文。';
+const CARRY_MULTIPLE_MESSAGE =
+  '同句或同刻动作在本稿出现多处，无法唯一确定位置；未冻结候选。'
+  + '若主笔决定不再保留该项，可把对应 ref 从 retain 去掉后，用同一正文重新 freeze，或先让该片段在本稿只出现一次；'
+  + '系统不会自动挑任一处，也不会删改 retain。';
+const CARRY_STALE_MESSAGE =
+  '本场保留依据已真实过期：当前稿、书位或资料已变化；未冻结候选。'
+  + '请重新 start 读取当前稿，再决定是否保留；不要沿用旧 ref。';
+const CARRY_UNAVAILABLE_MESSAGE =
+  '无权或无来源：retain 引用了当前不能保留的 ref（未选、非本场、旧场或伪造编号，或本场第二拍尚未完成）；未冻结候选。'
+  + '请只引用本场 respond 回执 retainable 中的 ref。';
+const CARRY_AMBIGUOUS_MESSAGE =
+  '本场存在多个或歧义的试演保留来源，无法唯一核对；未冻结候选。请重新 start 并只按当前一场 respond 后的 retainable 引用。';
+const CARRY_SLICE_MESSAGE = '可保留片段不在本稿唯一位置；未冻结候选';
+
+/** entry-scene 桥的失败可能带普通数据 reason；只在有证据时细分，不能把所有 conflict 当重句。 */
+function carryFailureFromBridge(code: string, reason?: string): ContinuityFailure {
+  // 这些旧安全码的语义不属于 retain 原因分类；无论桥是否附 reason 都保持旧映射，
+  // 不能把 invalid/unavailable 等改成 stale 或丢失原码。
+  if (code === 'invalid' || code === 'limit' || code === 'scope'
+    || code === 'declined' || code === 'unavailable') {
+    return lineFailure('freeze', code);
+  }
+  switch (reason) {
+    case 'quote_missing':
+    case 'missing':
+      return failure(TRIAL_ERROR_STALE, CARRY_MISSING_MESSAGE);
+    case 'quote_multiple':
+      return failure(TRIAL_ERROR_CONFLICT, CARRY_MULTIPLE_MESSAGE);
+    case 'ref_unavailable':
+    case 'no_source':
+      return failure(TRIAL_ERROR_STALE, CARRY_UNAVAILABLE_MESSAGE);
+    case 'stale':
+      return failure(TRIAL_ERROR_STALE, CARRY_STALE_MESSAGE);
+    case 'ambiguous_state':
+      return failure(TRIAL_ERROR_CONFLICT, CARRY_AMBIGUOUS_MESSAGE);
+    case 'slice_mismatch':
+      return failure(TRIAL_ERROR_STALE, CARRY_SLICE_MESSAGE);
+    default:
+      break;
+  }
+  switch (code) {
+    case 'missing':
+      return failure(TRIAL_ERROR_STALE, CARRY_MISSING_MESSAGE);
+    case 'conflict':
+      return failure(TRIAL_ERROR_CONFLICT, CARRY_AMBIGUOUS_MESSAGE);
+    case 'blocked':
+      return failure(TRIAL_ERROR_STALE, CARRY_UNAVAILABLE_MESSAGE);
+    case 'stale':
+      return failure(TRIAL_ERROR_STALE, CARRY_STALE_MESSAGE);
+    default:
+      return lineFailure('freeze', code);
+  }
+}
+
+/** 旧绑定 beat 的 carryFor 只有“多处命中”才会返回 conflict，可据此细分。 */
+function carryFailureFromLegacyBeat(code: string): ContinuityFailure {
+  switch (code) {
+    case 'missing': return failure(TRIAL_ERROR_STALE, CARRY_MISSING_MESSAGE);
+    case 'conflict': return failure(TRIAL_ERROR_CONFLICT, CARRY_MULTIPLE_MESSAGE);
+    case 'blocked': return failure(TRIAL_ERROR_STALE, CARRY_UNAVAILABLE_MESSAGE);
+    case 'stale': return failure(TRIAL_ERROR_STALE, CARRY_STALE_MESSAGE);
+    default: return lineFailure('freeze', code);
+  }
+}
 
 interface ProjectScope {
   readonly key: string;
@@ -1263,7 +1338,7 @@ export function createContinuityTool(
           return failure(TRIAL_ERROR_STALE, 'retain 只能引用本场第二拍可保留的真实 ref；请先完成本场试演');
         }
         if (retain.some(ref => !beat.retainable.includes(ref))) {
-          return failure(TRIAL_ERROR_STALE, 'retain 含有不是本场可保留的 ref；未冻结候选');
+          return failure(TRIAL_ERROR_STALE, CARRY_UNAVAILABLE_MESSAGE);
         }
         let result: Result<readonly Carry[]>;
         try {
@@ -1271,7 +1346,7 @@ export function createContinuityTool(
         } catch {
           return failure(TRIAL_ERROR_UNAVAILABLE, '无法核对本场可保留片段；未冻结候选');
         }
-        if (!result.ok) return lineFailure('freeze', result.code);
+        if (!result.ok) return carryFailureFromLegacyBeat(result.code);
         carry = result.value.map(item => ({ ...item }));
       } else {
         // New entry-scene path: only a live, already-responded entry rehearsal
@@ -1287,13 +1362,16 @@ export function createContinuityTool(
         if (external === undefined) {
           return failure(TRIAL_ERROR_STALE, 'retain 只能引用本场第二拍可保留的真实 ref；请先完成本场试演');
         }
-        if (!external.ok) return lineFailure('freeze', external.code);
+        if (!external.ok) {
+          const reason = asRecord(external)?.reason;
+          return carryFailureFromBridge(external.code, typeof reason === 'string' ? reason : undefined);
+        }
         carry = external.value.map(item => ({ ...item }));
       }
       for (const item of carry) {
         if (item.offset < 0 || item.offset + item.fragment.length > normalized.text.length
           || normalized.text.slice(item.offset, item.offset + item.fragment.length) !== item.fragment) {
-          return failure(TRIAL_ERROR_STALE, '可保留片段不在本稿唯一位置；未冻结候选');
+          return failure(TRIAL_ERROR_STALE, CARRY_SLICE_MESSAGE);
         }
       }
     }
@@ -1784,12 +1862,18 @@ export function createContinuityTool(
       render: (_args, value) => renderContinuity(value, hasPanel),
     },
     async execute(args, exec) {
-      const parsed = structuredClone(argsRecord(args));
-      const actionRaw = requiredString(parsed, 'action');
+      // Keep the exact caller payload for callId identity: normalizing the complete
+      // start template is an execution convenience, not permission to replay a
+      // different request under the same id.
+      const rawParsed = structuredClone(argsRecord(args));
+      const actionRaw = requiredString(rawParsed, 'action');
       if (!(CONTINUITY_ACTIONS as readonly string[]).includes(actionRaw)) {
         throw new ToolArgsError('action 只能是 start、freeze、read、review、preview、choose、from_formal、attach、rehearse 或 respond');
       }
       const action = actionRaw as ContinuityAction;
+      const prepared = normalizeContinuityStartArgs04(rawParsed);
+      if (!prepared.ok) throw new ToolArgsError(prepared.message);
+      const parsed = prepared.args;
       const allowed = ACTION_KEYS[action];
       const extra = Object.keys(parsed).filter(key => !allowed.has(key));
       if (extra.length > 0) {
@@ -1808,7 +1892,7 @@ export function createContinuityTool(
       if (!nonemptyString(exec.callId, 512)) return toJson(failure(TRIAL_ERROR_INVALID));
       // An invocation must be claimed before the first asynchronous read, not after a prompt or a paid run.
       const actionKey = JSON.stringify([agent.session.id, exec.callId]);
-      const fingerprint = sha256(JSON.stringify([runtime.workingDirectory.get(agent.session), parsed]));
+      const fingerprint = sha256(JSON.stringify([runtime.workingDirectory.get(agent.session), rawParsed]));
       const pending = inFlight.get(actionKey);
       if (pending !== undefined) {
         if (pending.fingerprint !== fingerprint) return toJson(failure(TRIAL_ERROR_CONFLICT));

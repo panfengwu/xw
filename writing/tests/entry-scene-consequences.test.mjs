@@ -43,8 +43,15 @@ const ENTRY_CONFIG = { ...NORMAL, entryScene: true };
 // 旧 `continuity-tool.ts` 在本场没有旧 beat 时的原 stale 文案，必须逐字保留。
 const OLD_STALE_MESSAGE = 'retain 只能引用本场第二拍可保留的真实 ref；请先完成本场试演';
 const SLICE_STALE_MESSAGE = '可保留片段不在本稿唯一位置；未冻结候选';
-// externalCarry 返回 Result 时走 lineFailure('freeze', code)：blocked / missing 都映射成 trial_progress_stale 的通用文案。
-const MAPPED_STALE_MESSAGE = '当前稿、书位或资料已变化，请重新读取当前稿';
+// externalCarry 的失败现在直接回分因后的 raw message（不靠非枚举字段传原因）：
+// 不可保留/无来源与缺句各有精确断言；无本场来源时仍保留上面的旧文案。
+const UNRETURNABLE_RETAIN_MESSAGE =
+  '无权或无来源：retain 引用了当前不能保留的 ref（未选、非本场、旧场或伪造编号，或本场第二拍尚未完成）；未冻结候选。'
+  + '请只引用本场 respond 回执 retainable 中的 ref。';
+const MISSING_RETAIN_MESSAGE =
+  '本稿找不到要保留的原句、同刻动作或已核实的实收片段（retain 引用的片段至少有一项未命中）；未冻结候选。'
+  + '若主笔决定不再保留该项，可把对应 ref 从 retain 去掉后，用同一正文重新 freeze，不必改回原句；'
+  + '系统不会自动删改 retain 或正文。';
 
 const LIFE = {
   [P1]: [
@@ -562,10 +569,10 @@ test('只选 speak：未选 act/propose/silent 不进后续，未转送无听闻
   // 不实片段/非 retainable ref 都不能保留。
   const late = trialFailed(await f.chapter('freeze', { chapterTitle: '丙稿', text: '第二章\n\n丙提议。\n', retain: [p3Ref] }), 'retain propose');
   assert.equal(late.code, 'trial_progress_stale');
-  assert.equal(late.message, MAPPED_STALE_MESSAGE);
+  assert.equal(late.message, UNRETURNABLE_RETAIN_MESSAGE);
   const missing = trialFailed(await f.chapter('freeze', { chapterTitle: '缺句稿', text: '这一版里没有那句。\n', retain: [p1Ref] }), 'retain missing');
   assert.equal(missing.code, 'trial_progress_stale');
-  assert.equal(missing.message, MAPPED_STALE_MESSAGE);
+  assert.equal(missing.message, MISSING_RETAIN_MESSAGE);
   assert.equal(actors.calls.length, 8, '被拒的 retain 不能重派演员');
 
   // 只有已选 P1 的 speak 真的写进正文，才可按同 ref 保留。
