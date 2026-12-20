@@ -18,6 +18,7 @@ import {
   chooseByTitle04,
   installFakeActors04,
   preparedBook04,
+  rememberSubBook04,
   sha,
   snapshot04,
 } from './support/full04-a-fixture.mjs';
@@ -28,7 +29,8 @@ import { createBook, rememberFirst, writeScene } from './support/continuity-harn
  * - min：最小合法参数形状（业务状态/授权仍须由既有流程成立）；
  * - allowed：该动作旧白名单允许的全部键；
  * - business：真正会改变读回/写入内容的业务键；
- * - neutral：已证明可接受的中性形状（不构成授权或结论）；
+ * - neutral：中性形状。start 至 choose 另接受完整 11 键中本动作以外的精确占位；
+ *   业务键不因出现在完整模板里而免检，部分填充仍拒绝。
  * - reject：应拒绝的形状；
  * - effects：副作用边界。
  */
@@ -458,16 +460,102 @@ test('A04-contract-5 attach / rehearse / respond 极小形状在真实授权与�
   assert.equal(fx.chapterCards().length, 0, '演员候选不是续章展示卡，不自动成稿');
 });
 
-test('A04-contract-6 其它动作不接纳通用空模板填充：仅 start 的 A1 已证；其余保持旧严格白名单', async t => {
+test('A04-contract-6 未 start 不能用空模板操作候选；正式来源、绑定和试演仍拒绝整套模板', async t => {
   const fx = await preparedBook04(t);
   const before = snapshot04(fx);
   const actions = ['freeze', 'read', 'review', 'preview', 'choose', 'from_formal', 'attach', 'rehearse', 'respond'];
   for (const action of actions) {
     const padded = { ...a1Template04(), action };
     const outcome = await attempt04(() => fx.host.call(FULL04_C, padded, fx.agent()));
+    if (['freeze', 'read', 'review', 'preview', 'choose'].includes(action)) {
+      // 与最小请求同样受制于当前书位，模板本身不能激活候选。
+      assert.equal(outcome.threw, false);
+      assert.equal(outcome.value.code, 'trial_progress_stale');
+      assertNoBusinessChange04(before, snapshot04(fx), action);
+      continue;
+    }
     assertThrowsToolArgs04(outcome, `${action} 通用空模板填充`);
     assert.equal(outcome.message.includes('11'), false, '其它动作不应被 start 的模板提示接管');
     assertNoBusinessChange04(before, snapshot04(fx), `${action} 通用空模板填充`);
   }
   assert.equal((await fx.chapter('start')).ok, true, 'start 本身仍正常');
+});
+
+// 合成资料，使用公开调用和宿主回执，不直接写书位或审核结果。
+test('完整模板：同版读回、阻断、复审、取消、选乙；重建宿主只接所选目录的乙', async t => {
+  const fx = await preparedBook04(t);
+  const projectDir = '分册';
+  const sub = await rememberSubBook04(fx, projectDir, '分册第一章。');
+  const call = (action, fields = {}) => fx.host.call(FULL04_C, a1Template04({ action, projectDir, ...fields }));
+  assert.equal((await call('start')).text, sub.text);
+  const before = snapshot04(fx);
+  for (const title of ['甲稿', '乙稿']) {
+    const text = title + '。\n';
+    const frozen = await call('freeze', { chapterTitle: title, text });
+    assert.equal(frozen.ok, true, JSON.stringify(frozen));
+    assert.equal(frozen.revision, sha(text));
+    const id = { draftId: frozen.draftId };
+    const review = { ...id, verdict: 'pass', summary: '已核读本稿。', findings: [] };
+    assert.equal((await call('review', review)).ok, false, '未读不能先审');
+    assert.equal((await call('read', id)).text, text);
+    assert.equal((await call('preview', id)).ok, false, '占位 pass 不算审核');
+    const findings = [{ severity: 'blocking', quote: title, note: '须复核。' }];
+    assert.equal((await call('review', { ...review, findings })).ok, false, '不能丢弃阻断意见');
+    assert.equal((await call('review', { ...review, verdict: 'blocked', findings })).verdict, 'blocked');
+    assert.equal((await call('preview', id)).ok, false);
+    assert.equal((await call('review', review)).verdict, 'pass');
+    assert.equal((await call('preview', id)).text, text);
+  }
+  assert.equal(fx.chapterCards().length, 2);
+  assert.equal(snapshot04(fx).tableSha256, before.tableSha256);
+  fx.answer(QUESTIONS.pick, ANSWERS.cancel);
+  assert.equal((await call('choose')).ok, false);
+  assert.equal((await call('start')).text, sub.text);
+  chooseByTitle04(fx, '乙稿');
+  assert.equal((await call('choose')).order, 2);
+  assert.equal(snapshot04(fx).asks, before.asks + 2);
+  fx.restart();
+  assert.equal((await call('start')).text, '乙稿。\n');
+  assert.equal((await fx.chapter('start')).text, fx.first, '根书未动');
+});
+
+test('完整模板只剔除精确的无关占位：缺键、错型、实义字段、错目录不进入业务', async t => {
+  const fx = await preparedBook04(t);
+  assert.equal((await fx.chapter('start')).ok, true);
+  const before = snapshot04(fx);
+  for (const action of ['freeze', 'read', 'review', 'preview', 'choose']) {
+    const args = a1Template04(CONTRACT[action].min);
+    const invalid = [
+      a1Template04(args, ['deliveries']), { ...args, extra: '' }, { ...args, confirmed: true },
+      { ...args, selected: ['无效选择'] }, { ...args, deliveries: null }, { ...args, selected: '' },
+      { ...args, projectDir: ' ' }, { ...args, projectDir: null }, { ...args, projectDir: '../other' },
+    ];
+    for (const key of UNION_KEYS.filter(key => !CONTRACT[action].allowed.includes(key))) {
+      const value = args[key];
+      invalid.push({ ...args, [key]: Array.isArray(value) ? ['非空'] : key === 'verdict' ? 'blocked' : ' ' });
+    }
+    for (const bad of invalid) {
+      assertThrowsToolArgs04(await attempt04(() => fx.host.call(FULL04_C, bad)), action);
+    }
+    assertNoBusinessChange04(before, snapshot04(fx), action);
+  }
+  const invalidRef = a1Template04({ ...CONTRACT.freeze.min, retain: ['未产生的动作'] });
+  assert.equal((await fx.host.call(FULL04_C, invalidRef)).ok, false, '不能把 retain 当占位丢弃');
+  assertNoBusinessChange04(before, snapshot04(fx));
+});
+
+test('同一 callId 下完整模板与最小请求仍是不同请求，不能再次冻结', async t => {
+  const fx = await preparedBook04(t);
+  assert.equal((await fx.chapter('start')).ok, true);
+  const tool = fx.host.registered.get(FULL04_C);
+  const exec = { agent: fx.agent(), signal: new AbortController().signal, callId: randomUUID(), log: { turn: 1, step: 1 } };
+  const minimal = CONTRACT.freeze.min;
+  const full = a1Template04(minimal);
+  const original = structuredClone(full);
+  const frozen = await tool.execute(full, exec);
+  assert.equal(frozen.ok, true);
+  assert.deepEqual(full, original);
+  assert.equal((await tool.execute(minimal, exec)).code, 'trial_progress_conflict');
+  assert.equal((await tool.execute(full, exec)).code, 'trial_progress_stale');
+  assert.equal((await fx.chapter('read', { draftId: frozen.draftId })).text, minimal.text);
 });

@@ -44,7 +44,7 @@ import { createChapterLine } from '../../application/series-chapter.js';
 import { createActorPresetManager, DEFAULT_ACTOR_PRESET } from './actor-preset.js';
 import { createNativeActorRuntime } from './actor-runtime.js';
 import { CHAPTER_TRIAL_TOOL, chapterPreviewMeta, installChapterTrialProjection } from './continuity-preview.js';
-import { normalizeContinuityStartArgs04 } from './continuity-args-04.js';
+import { normalizeContinuityStartArgs04, stripCandidatePadding } from './continuity-args-04.js';
 import type {
   DshAgent,
   DshContentBlock,
@@ -1863,7 +1863,7 @@ export function createContinuityTool(
     },
     async execute(args, exec) {
       // Keep the exact caller payload for callId identity: normalizing the complete
-      // start template is an execution convenience, not permission to replay a
+      // template is an execution convenience, not permission to replay a
       // different request under the same id.
       const rawParsed = structuredClone(argsRecord(args));
       const actionRaw = requiredString(rawParsed, 'action');
@@ -1873,8 +1873,8 @@ export function createContinuityTool(
       const action = actionRaw as ContinuityAction;
       const prepared = normalizeContinuityStartArgs04(rawParsed);
       if (!prepared.ok) throw new ToolArgsError(prepared.message);
-      const parsed = prepared.args;
       const allowed = ACTION_KEYS[action];
+      const parsed = stripCandidatePadding(prepared.args, allowed);
       const extra = Object.keys(parsed).filter(key => !allowed.has(key));
       if (extra.length > 0) {
         throw new ToolArgsError(`${action} 不接受额外参数；父版、书号、选择、授权、资料、正文与版本由宿主流程决定`);
