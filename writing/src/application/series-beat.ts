@@ -9,6 +9,7 @@
  */
 
 import { actorPrompt, buildActorPacket } from '../domain/actor-context.js';
+import { full04bProjectSpace } from '../domain/full04b-c-space.js';
 import type { EntryActorLife, EntrySceneProjection } from '../domain/entry-scene.js';
 import type { Carry, EntryAftermath, MutableBeatDispatchFacts } from './continuity-contract.js';
 export type { EntryAftermath } from './continuity-contract.js';
@@ -289,6 +290,15 @@ export function validateEntryProjection(
         if (!Array.isArray(life[bucket])) return undefined;
       }
       lives.set(person, life as unknown as EntryActorLife);
+    }
+    // 不接受与投影不一致的局部位置或视听；不能从同一处所推断彼此知情。
+    if (entry.space !== undefined) {
+      const local = full04bProjectSpace(entry.space, people);
+      if (!local.ok) return undefined;
+      for (const row of local.value.reach) {
+        const actual = reachByDirection.get(directionKey(row.from, row.to));
+        if (row.sight !== (actual?.sight ?? false) || row.hearing !== (actual?.hearing ?? 'none')) return undefined;
+      }
     }
     const rawReach = entry.reach;
     if (!Array.isArray(rawReach)) return undefined;
@@ -786,7 +796,7 @@ function buildRequests(
       const input: ActorPacketInput = {
         ...priorFor(person, carry),
         actor: person,
-        location: after?.locations.get(person) ?? place,
+        location: after?.locations.get(person) ?? entry?.space?.at[person] ?? place,
         present,
         ...(doing.length === 0 ? {} : { doing }),
         entryLife,

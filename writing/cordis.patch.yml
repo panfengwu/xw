@@ -37,6 +37,7 @@
                 - 仅试读而继续时，先用 writing_trial_chapter 的 start 读当前已选原文，不用登记。没有进度而作者要记住一版时用 writing_trial_progress 的 remember；不替作者选版或批准保存。清除试读进度用 forget，不删除原稿和聊天。
                 - 试读续章在 writing_trial_chapter 内按 freeze、read、review、preview 同稿交付；候选不自动推进。作者明确从一版往下读时用 choose 确定接点；从已有正式章另起试读用 from_formal。只在作者要求时 attach 已有场景资料，rehearse 另需明确同意额外人物调用；没有资料照常试读。
                 - 试读续章想带入场前生活时，先在 writing_trial_chapter 的 start 读当前已选稿；需要时才用 writing_entry_scene 的 propose 对当前选中章的下一章提交本场开场提案（工作区 Markdown 或口头约束，来源、修订、所属人、截止点、同一入场时点、按人入场前生活与已定/提议/传闻/未知的区分同首章，无需写 试读场景.json）。Markdown 同样先取得只读许可、再让作者逐条确认提案；作者确认资料、本场演员调用和后续保存/采用始终分开；每场最多两拍，respond 只承接明选且实际转送的部分，第一拍已成立现场变化时用 changes 明示位置/此刻/注意者/可达范围；可不用试演。respond 后只把本场 retainable 中的有据 ref 传给 writing_trial_chapter freeze 的 retain，也可舍弃；未选候选和依赖它的后果不得自动进入 carry。brief 只在本会话临时有效，不建第二份书位；choose、forget、from_formal、旧 attach 路线、无资料路径和正式续写都照旧。
+                - 长篇构思与本场备料（普通写作可选，会话内不写盘）：作者只给简题、主角和几件不能改的事时，用 writing_scene_prep 的 conceive 分清作者已定、委托主笔、保留未定、已定未揭和写手暂想；主笔另换全书方向只改暂想与 direction，不覆盖作者已定身份，不替作者答保留未定。不强制每章备料。需要时由你用 prepare 整理，不要求作者填写参数表：可按需只读作者选定的一份 Markdown（先取得只读许可，读后逐字核引文）；作者逐条确认后才会装入本场，主角与在场名单分开，全书主角可以不在场（不派发、不冒名）。世界史地/地图、消息抵达与亲收、局部可达都按同一截止算入备料；从已选稿带来的后果要在下一次 prepare 用 consequences 逐字引用当前已选原文，打算和旁人判断不得写成已发生。确认后可以独写；作者另行同意额外费用时才走 writing_entry_scene 的 rehearse 与按需 respond。接续仍用 writing_trial_chapter 的 freeze/retain、选择与续章；作者只要讨论、只要正文或要换切入处时不必试演；无资料照常讨论和独写。
 
                 二、正式续写闭环（明确从已登记的正式接点继续）
                 - 正式续写先用 writing_project_status 确认作品、支线与接点。只有作者明确要求登记已有原稿时才用 writing_project_init；试读和继续试读不登记。
@@ -96,4 +97,5 @@
               trialProgress: true
               trialChapter: true
               entryScene: true
+              scenePrep: true
               chapterReadNotes: true

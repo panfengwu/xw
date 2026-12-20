@@ -251,7 +251,17 @@ export interface EntryActorLife {
   readonly note: string;
 }
 
+/** 已核的局部位置与通路。只保存普通数据，原有入场路线没有此字段。 */
+export interface EntryLocalSpace {
+  readonly spots: readonly string[];
+  readonly at: Readonly<Record<string, string>>;
+  readonly views: readonly EntryReachView[];
+  readonly moves: readonly { readonly from: string; readonly to: string; readonly open: boolean }[];
+}
+
 export interface EntrySceneProjection {
+  /** 仅备料路线；参与场景签名。演员仅收到本人所处位置。 */
+  readonly space?: EntryLocalSpace;
   readonly asOf: string;
   readonly place: string;
   readonly people: readonly { readonly name: string; readonly life: EntryActorLife }[];
@@ -555,7 +565,13 @@ function readReach(value: unknown, names: readonly string[]): EntryReachView[] {
   return rows;
 }
 
-function buildEntryBrief(raw: unknown): EntryBriefView {
+/** 全线 04B：新准备路径可以把「全书主角」与「本场在场名单」分开传；旧调用不传选项，旧边界不变。 */
+export interface EntryBriefOptions {
+  /** 仅新准备路径显式传入 true：允许 protagonist 不在本场 people（全书主角本场缺席）。 */
+  readonly allowAbsentProtagonist?: boolean;
+}
+
+function buildEntryBrief(raw: unknown, options: EntryBriefOptions = {}): EntryBriefView {
   if (!isRecord(raw)) reject('invalid', '入场材料必须是对象');
 
   const at = requireLabel(raw.at, 'at', ENTRY_LIMITS.at);
@@ -587,7 +603,9 @@ function buildEntryBrief(raw: unknown): EntryBriefView {
   }
 
   const protagonist = requireName(raw.protagonist, 'protagonist');
-  if (!nameSet.has(protagonist)) reject('scope', 'protagonist 必须是本场 people 中的一位');
+  if (options.allowAbsentProtagonist !== true && !nameSet.has(protagonist)) {
+    reject('scope', 'protagonist 必须是本场 people 中的一位');
+  }
 
   const reach = readReach(raw.reach, names);
 
@@ -723,9 +741,9 @@ export function entryReservedConflict(view: EntryBriefView): EntryReservedConfli
  * - 生活交付文本（各桶 text、obligation.counterparty）与作者 reserved 原样重复或
  *   较长包含（较短一方 ≥4 字）时整份拒绝为 `conflict`，message 只用序号、不回显原文。
  */
-export function validateEntryBrief(raw: unknown): EntryResult<EntryBriefView> {
+export function validateEntryBrief(raw: unknown, options: EntryBriefOptions = {}): EntryResult<EntryBriefView> {
   try {
-    const view = buildEntryBrief(raw);
+    const view = buildEntryBrief(raw, options);
     const conflict = entryReservedConflict(view);
     if (conflict !== undefined) {
       return {
@@ -848,8 +866,13 @@ function quoteCheckItems(life: EntryLifeView): readonly QuoteCheckItem[] {
 export function entryQuoteProblem(
   view: EntryBriefView,
   sourceText: string,
+  /** 04B 新备料路径可选：除所选 Markdown 外，经宿主已选稿授权的额外原文（例如当前已选章）。 */
+  extraSources: readonly string[] = [],
 ): 'missing_quote' | 'quote_not_found' | undefined {
-  const source = normalizeLf(typeof sourceText === 'string' ? sourceText : '');
+  const sources = [
+    normalizeLf(typeof sourceText === 'string' ? sourceText : ''),
+    ...extraSources.map(text => normalizeLf(typeof text === 'string' ? text : '')),
+  ];
   for (const person of view.people) {
     for (const item of quoteCheckItems(person.life)) {
       const needsQuote = item.basis === 'fixed';
@@ -860,7 +883,7 @@ export function entryQuoteProblem(
       }
       if (typeof quote !== 'string' || quote.trim().length === 0) return 'missing_quote';
       const normalizedQuote = normalizeLf(quote);
-      if (!source.includes(normalizedQuote)) return 'quote_not_found';
+      if (!sources.some(source => source.includes(normalizedQuote))) return 'quote_not_found';
     }
   }
   return undefined;

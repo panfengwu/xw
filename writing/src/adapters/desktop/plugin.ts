@@ -23,6 +23,7 @@ import { createTrialRevisionTool } from './trial-revision.js';
 import { createTrialProgressTool } from './trial-progress-tool.js';
 import { CHAPTER_TRIAL_TOOL, createContinuityTool } from './continuity-tool.js';
 import { ENTRY_SCENE_TOOL, createEntrySceneTool } from './entry-scene-tool.js';
+import { SCENE_PREP_TOOL, createScenePrepTool } from './full04b-core-scene-prep-tool.js';
 import { StageActionEvidence } from '../../application/stage-action-evidence.js';
 import { StageSpeechEvidence } from '../../application/stage-speech.js';
 import {
@@ -80,6 +81,12 @@ export interface WritingPluginConfig {
    * 且非 stage 时额外注册 `writing_entry_scene`。默认关闭；不写盘、不建书位、不采用。
    */
   readonly entryScene?: boolean;
+  /**
+   * 全线 04B：普通写作的可选长篇构思与本场备料工具 `writing_scene_prep`（会话内、只读/不写盘、
+   * 不派发演员、不选版、不采用）。仅与 openingTrial、trialProgress、trialChapter、entryScene
+   * 同为 true 且非 stageTrialOnly 时注册；默认关闭。独立开关，尊重 omitTools 与释放。
+   */
+  readonly scenePrep?: boolean;
   /** 仅写作预设：为已完整读取的章节附一条同版定位材料，不改变宿主 read 的原始结果。 */
   readonly chapterReadNotes?: boolean;
   /**
@@ -246,6 +253,14 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
       ...(entrySceneRuntime === undefined ? {} : { externalCarry: entrySceneRuntime.externalCarry }),
     })
     : undefined;
+  // 全线 04B：唯一新增的主笔侧构思备料入口；仅普通预设明确接入且旧四开关具足时注册。
+  // 它只借入场试演 runtime 的 prepared bridge 装入已确认备料，不另建书位、演员或持久化。
+  const scenePrep = trialChapter && config.scenePrep === true
+    && !omitted.has(SCENE_PREP_TOOL)
+    && trialProgressRuntime !== undefined && entrySceneRuntime !== undefined;
+  const scenePrepRuntime = scenePrep
+    ? createScenePrepTool(ctx, { entry: entrySceneRuntime })
+    : undefined;
   const readOnly = { characterProfiles, plotlineLedger };
   const definitions = createWritingToolDefinitions(
     ctx, probeRuntime, segmentedWriting, openingTrials, hasOpeningPanel, readOnly, stageTrialOnly, stageRuntime, hasStageTrialPanel, stageSpeechEvidence, previewBasis, stageActionEvidence,
@@ -263,6 +278,8 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   if (trialChapterRuntime !== undefined) definitions.push(trialChapterRuntime.tool);
   // 全线 03：三开关 + entryScene 才注册可选入场试演；旧配置不增工具。
   if (entrySceneRuntime !== undefined) definitions.push(entrySceneRuntime.tool);
+  // 全线 04B：仅普通预设显式 scenePrep 才多出唯一构思备料入口；缺省配置不增工具。
+  if (scenePrepRuntime !== undefined) definitions.push(scenePrepRuntime.tool);
   // F3–F8：独立演员同样默认关闭。开着才建预设、注册工具；预设本身按需才注册。
   if (characterStage) {
     const actorPreset = config.actorStage?.actorPreset ?? DEFAULT_ACTOR_PRESET;
@@ -309,6 +326,7 @@ export function apply(ctx: DshHostContext, config: WritingPluginConfig = {}): vo
   }
   if (trialProgressRuntime !== undefined && typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
+      scenePrepRuntime?.dispose();
       entrySceneRuntime?.dispose();
       trialChapterRuntime?.dispose();
       trialProgressRuntime.dispose();

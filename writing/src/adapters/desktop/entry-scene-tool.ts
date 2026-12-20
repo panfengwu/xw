@@ -348,6 +348,65 @@ export interface EntrySceneToolRuntime {
     refs: readonly string[],
   ) => Promise<EntryCarryResult | undefined>;
   readonly dispose: () => void;
+  /**
+   * 全线 04B：新备料路径（writing_scene_prep）经作者确认后，把已确认的本场备料装进
+   * 本工具同一份状态机，后续 rehearse/respond/freeze(retain) 仍走原有授权执行边界。
+   * 只安装状态，不派发、不写盘；旧 propose 路径完全不受影响。
+   */
+  readonly prepared: EntryPreparedBridge;
+}
+
+/** 新备料路径已核过的来源事实（与旧 SourceFacts 同形，供 stateLive 复核）。 */
+export interface EntryPreparedSource {
+  readonly kind: 'markdown' | 'oral';
+  readonly path?: string;
+  readonly revision: string;
+  readonly owner: string;
+  readonly cutoff: string;
+  readonly text?: string;
+  readonly identity?: string;
+  readonly canonicalPath?: string;
+  readonly fingerprint?: string;
+  readonly statVersion?: string;
+}
+
+/** 新备料路径装入同一状态机时提交的已确认备料（全部由主控 prep 入口校验/构造）。 */
+export interface EntryPreparedInstall {
+  readonly expected: EntryPreparedScopeInfo;
+  readonly source: EntryPreparedSource;
+  readonly brief: EntryBriefView;
+  readonly projection: EntrySceneProjection;
+  readonly book: BeatBook;
+  readonly scene: BoundScene;
+  readonly briefId: string;
+}
+
+export interface EntryPreparedScopeInfo {
+  readonly stamp: ScopeStamp;
+  readonly key: string;
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly projectDir: string;
+  readonly projectIdentity: string;
+  readonly workspaceId: string;
+  readonly bookEpoch: number;
+  readonly mode: 'opening' | 'continuation';
+  readonly hasOpeningDraft: boolean;
+  readonly book?: CurrentBook;
+}
+
+export interface EntryPreparedBridge {
+  readonly inspect: (
+    exec: DshToolRunContext,
+    projectDir: string | undefined,
+  ) => Promise<{ readonly ok: true; readonly value: EntryPreparedScopeInfo } | EntrySceneFailure>;
+  readonly install: (
+    exec: DshToolRunContext,
+    projectDir: string | undefined,
+    input: EntryPreparedInstall,
+  ) => Promise<{ readonly ok: true; readonly briefId: string; readonly mode: 'opening' | 'continuation' } | EntrySceneFailure>;
+  readonly live: (exec: DshToolRunContext, key: string, briefId: string) => Promise<boolean>;
+  readonly drop: (key: string, briefId: string) => void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -2443,6 +2502,116 @@ export function createEntrySceneTool(
     }
   };
 
+  const prepared: EntryPreparedBridge = {
+    async inspect(exec, projectDirInput) {
+      try {
+        if (disposed) return failure('entry_scene_unavailable', '本场备料状态已释放；请重新开始');
+        const runtime = requireRuntime(ctx, exec);
+        const normalized = normalizeProjectDir(projectDirInput);
+        if (!normalized.ok) return failure('entry_scene_invalid', '项目目录不合法');
+        const inspected = await inspectScope(runtime, exec, normalized.path);
+        if (!inspected.ok) return inspected.value;
+        const scope = inspected.value;
+        return {
+          ok: true,
+          value: {
+            key: scope.key, stamp: scope.stamp,
+            sessionId: scope.sessionId,
+            cwd: scope.cwd,
+            projectDir: scope.projectDir,
+            projectIdentity: scope.projectIdentity,
+            workspaceId: scope.workspaceId,
+            bookEpoch: scope.bookEpoch,
+            mode: scope.mode,
+            hasOpeningDraft: scope.hasOpeningDraft,
+            ...(scope.book === undefined ? {} : { book: structuredClone(scope.book) }),
+          },
+        };
+      } catch {
+        return failure('entry_scene_unavailable', '无法确认当前工作区与书位；未使用任何材料');
+      }
+    },
+    async install(exec, projectDirInput, input) {
+      try {
+        if (disposed) return failure('entry_scene_unavailable', '本场备料状态已释放；未装入');
+        const runtime = requireRuntime(ctx, exec);
+        const normalized = normalizeProjectDir(projectDirInput);
+        if (!normalized.ok) return failure('entry_scene_invalid', '项目目录不合法');
+        const inspected = await inspectScope(runtime, exec, normalized.path);
+        if (!inspected.ok) return inspected.value;
+        const scope = inspected.value;
+        const before = states.get(scope.key);
+        const expected = input.expected;
+        // 问答间隙必须仍是同一书位、工作区和已读版本；不能等到要付费派发才发现资料变了。
+        if (scope.key !== expected.key || scope.mode !== expected.mode || scope.bookEpoch !== expected.bookEpoch
+          || !isDeepStrictEqual(scope.stamp, expected.stamp)
+          || !await checkSourceStable(input.source, scope.workspace)
+          || !await checkScopeStable(scope, runtime, exec) || disposed || exec.signal.aborted
+          || states.get(scope.key) !== before) {
+          return failure('entry_scene_stale', '确认期间资料、书位或工作区发生变化；未装入本场');
+        }
+        dropStatesOutside(scope.sessionId, scope.cwd, scope.key);
+        if (scope.mode === 'opening' && scope.hasOpeningDraft) {
+          return failure('entry_scene_conflict', '本会话已有首章试稿；不能再用演员照演已写稿件。请先完成当前试稿，或明确放弃后再从先试演开始');
+        }
+        if (scope.mode === 'continuation') {
+          if (scope.book === undefined || !isDeepStrictEqual(input.book, scope.book)) {
+            return failure('entry_scene_stale', '准备期间书位已经变化；旧备料失效，请重新准备本场');
+          }
+        } else if (!('opening' in input.book)) {
+          return failure('entry_scene_invalid', '首章入场备料缺少无前章标记；未装入');
+        }
+        // 只收已由主控 prep 入口核过的条目；这里再校一次人员名单与投影是否与 brief 一致。
+        const briefNames = input.brief.people.map(person => person.name);
+        const projectionNames = input.projection.people.map(person => person.name);
+        if (briefNames.length !== input.scene.request.exchange.people.length
+          || briefNames.some((name, index) => name !== input.scene.request.exchange.people[index])
+          || briefNames.length !== projectionNames.length
+          || briefNames.some((name, index) => name !== projectionNames[index])) {
+          return failure('entry_scene_invalid', '本场备料的人员名单不一致；未装入');
+        }
+        const previous = states.get(scope.key);
+        if (previous !== undefined) dropState(previous);
+        const state: EntryState = {
+          generation: ++generationCounter,
+          scope,
+          source: input.source as SourceFacts,
+          brief: input.brief,
+          projection: input.projection,
+          briefId: input.briefId,
+          book: input.book,
+          scene: input.scene,
+          exec,
+          phase: 'proposed',
+          attemptedRehearse: false,
+          attemptedRespond: false,
+          spentNext: null,
+          beat: null,
+        };
+        states.set(scope.key, state);
+        while (states.size > MAX_ACTIVE_STATES) {
+          const oldest = states.keys().next().value as string | undefined;
+          if (oldest === undefined || oldest === scope.key) break;
+          const victim = states.get(oldest);
+          if (victim !== undefined) dropState(victim);
+        }
+        return { ok: true, briefId: input.briefId, mode: scope.mode };
+      } catch {
+        return failure('entry_scene_unavailable', '无法装入本场备料；未派发演员');
+      }
+    },
+    async live(exec, key, briefId) {
+      const state = states.get(key);
+      if (!state || state.briefId !== briefId) return false;
+      return stateLive(state, requireRuntime(ctx, exec), exec, true);
+    },
+    drop(key, briefId) {
+      // 不清另一场提案，也不在等待 I/O 后误删刚刚建立的新状态。
+      const state = states.get(key);
+      if (state?.briefId === briefId) dropState(state);
+    },
+  };
+
   const tool: DshToolDefinition = {
     name: ENTRY_SCENE_TOOL,
     description: '普通写作的可选人物入场试演（首章起稿前或续章试读的下一章）。只有作者愿意另花一次试演费用时才用。propose：由主笔提交工作区一份作者选定 Markdown（sourcePath）或没有文件时的口头开场提案，分清已定/提议/传闻/未知，写清 owner、cutoff 与同一入场时点。Markdown 必须先取得作者对这份文件的只读许可（entry-scene-read），同意后才读取并逐字核对引文；随后作者另看一份逐人逐条展示原文/引文/关系方向的提案确认（entry-scene-brief），才能采用为本场资料。选读不等于采用、演员试演或保存。rehearse：作者已确认本场资料后，调用前宿主再次单独确认人数、最多两拍与额外调用上限；按人只投本人入场前生活，第一拍互不可见。respond：用第一拍明选 ref 与实际可见可听的片段进入第二拍；可用可选 changes 明确声明已成立的现场变化（谁改到哪里、此刻在做什么、谁真正注意到、变化后按人可达）：变化引用第一拍已选可见动作，不靠文本猜语义；未声明则沿用旧规则。每场至多两拍，不重抽。discard：丢弃本场临时提案/候选。全程不写盘、不登记、不采用；未登记首章走真正无前章路径，不造第零章、不伪造已选稿/稿件/审阅/卡片凭据、不建书位；主笔取舍后仍用原首章/续章试读交付。 四个动作共用一份参数声明：people 只属于 propose（必填 1–8 人）；rehearse、respond、discard 必须省略 people 或传精确 []，不得带人改名单；其余不适用字段也只能用精确空串/空数组占位。',
@@ -2659,5 +2828,6 @@ export function createEntrySceneTool(
     tool,
     externalCarry,
     dispose,
+    prepared,
   };
 }

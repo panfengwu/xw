@@ -42,6 +42,8 @@ import type {
 } from './continuity-contract.js';
 import type { EntryActorLife } from '../domain/entry-scene.js';
 import { entryReservedTextConflict, normalizeForReserved } from '../domain/entry-scene.js';
+import type { Full04bSpaceSnapshot } from '../domain/full04b-core-contract.js';
+import { full04bCanMove, full04bReachFromSpace } from '../domain/full04b-c-space.js';
 import { dispatchBeat, validateEntryProjection } from './series-beat.js';
 
 /** 与旧 nextRequests 同一组保护上限；人员有限、最多两拍。 */
@@ -724,6 +726,7 @@ function readChanges(
   deliveries: readonly PlannedDelivery[],
   people: readonly string[],
   place: string,
+  space?: Full04bSpaceSnapshot,
 ): Result<readonly NormalizedChange[]> {
   if (!Array.isArray(raw)) return fail('invalid');
   if (raw.length > MAX_PEOPLE) return fail('invalid');
@@ -752,11 +755,13 @@ function readChanges(
       : (candidate.outcome === 'speak' ? candidate.actionText : undefined);
     if (action === undefined || action.length === 0) return fail('blocked');
 
-    let location = place;
+    const start = space?.at[actor] ?? place;
+    let location = start;
     let locationGiven = false;
     if (itemRaw['location'] !== undefined) {
       if (!isKey(itemRaw['location'], MAX_PLACE)) return fail('invalid');
       location = itemRaw['location'];
+      if (space && !full04bCanMove(space, start, location)) return fail('blocked');
       locationGiven = true;
     }
 
@@ -914,14 +919,22 @@ function buildEntryAftermath(
   baseReachByDirection: ReadonlyMap<string, StageReach>,
   entryLives: ReadonlyMap<string, EntryActorLife>,
   deliveries: readonly PlannedDelivery[],
-): EntryAftermath {
-  const locations: Record<string, string> = {};
-  for (const person of people) locations[person] = place;
+  space?: Full04bSpaceSnapshot,
+): Result<EntryAftermath> {
+  const locations: Record<string, string> = Object.create(null);
+  for (const person of people) locations[person] = space?.at[person] ?? place;
   for (const change of changes) locations[change.actor] = change.location;
 
   // 变化后 reach：baseReach 逐行被 changes.reach 里同方向的合法行覆盖；新方向追加。
   const afterByDirection = new Map<string, StageReach>();
-  for (const row of baseReach) afterByDirection.set(directionKey(row.from, row.to), { ...row });
+  let nextReach = baseReach;
+  if (space) {
+    // 消息转送只按变化前的可达。此处只重算下一拍，没注意到的人仍保留原来所见。
+    const revised = full04bReachFromSpace({ ...space, at: locations }, people);
+    if (!revised.ok) return fail('invalid');
+    nextReach = revised.value;
+  }
+  for (const row of nextReach) afterByDirection.set(directionKey(row.from, row.to), { ...row });
   for (const change of changes) {
     for (const row of change.reach ?? []) {
       afterByDirection.set(directionKey(row.from, row.to), { ...row });
@@ -945,17 +958,17 @@ function buildEntryAftermath(
   }
 
   for (const change of changes) {
-    const row = { actor: change.actor, from: place, to: change.location };
+    const row = { actor: change.actor, from: space?.at[change.actor] ?? place, to: change.location };
     // actor 自己：知道自己的变化；所见按新位置 + 变化后 reach 重算。
     noticed[change.actor] = [...(noticed[change.actor] ?? []), row];
     present[change.actor] = people.filter(other => other !== change.actor
-      && locations[other] === change.location
+      && (space !== undefined || locations[other] === change.location)
       && afterByDirection.get(directionKey(other, change.actor))?.sight === true);
     // noticedBy 者：按 actor 新位置与变化后 sight 增删 actor；未注意者不动。
     for (const observer of change.noticedBy) {
       if (observer === change.actor) continue;
       noticed[observer] = [...(noticed[observer] ?? []), row];
-      const visible = locations[observer] === change.location
+      const visible = (space !== undefined || locations[observer] === change.location)
         && afterByDirection.get(directionKey(change.actor, observer))?.sight === true;
       const others = (present[observer] ?? []).filter(name => name !== change.actor);
       present[observer] = visible ? [...others, change.actor] : others;
@@ -971,7 +984,7 @@ function buildEntryAftermath(
   for (const change of changes) {
     if (change.doing.explicit) {
       currentDoing[change.actor] = change.doing.text;
-    } else if (change.location !== place) {
+    } else if (change.location !== (space?.at[change.actor] ?? place)) {
       currentDoing[change.actor] = null;
     } else {
       // 位置未改、显式 doing 省略：沿用该人 entryLife 的当前 doing（只取 basis !== 'unknown'）。
@@ -1007,15 +1020,10 @@ function buildEntryAftermath(
       && known(other));
   }
 
-  return {
-    locations,
-    present,
-    currentDoing,
-    noticed,
-    audible,
-    baseReach: baseReach.map(row => ({ ...row })),
-    reach,
-  };
+  return { ok: true, value: {
+    locations, present, currentDoing, noticed, audible,
+    baseReach: baseReach.map(row => ({ ...row })), reach,
+  } };
 }
 
 function samePerception(
@@ -1293,7 +1301,7 @@ export const openBeat: OpenBeat = (access) => {
         // changes 缺省或 [] = 没声明任何变化：走与旧路径逐字段一致的路线（不构造 aftermath）。
         if (changes !== undefined && (!Array.isArray(changes) || changes.length > 0)) {
           if (p.scene.entry === undefined || p.entryLives === undefined) return fail('blocked');
-          const changed = readChanges(changes, plan.selected, firstBeat.candidates, plan.deliveries, p.people, p.place);
+          const changed = readChanges(changes, plan.selected, firstBeat.candidates, plan.deliveries, p.people, p.place, p.scene.entry.space);
           if (!changed.ok) return fail(changed.code);
           // R2-3 / R3-2：显式 doing/location 与作者保留事项直接冲突且无合法依据，或 location 命中
           // reserved 却要转给缺独立明确依据的 noticedBy 收件人时，整条 next 拒绝；
@@ -1303,9 +1311,11 @@ export const openBeat: OpenBeat = (access) => {
           )) {
             return fail('conflict');
           }
-          aftermath = buildEntryAftermath(
-            changed.value, p.people, p.place, p.reach, p.reachByDirection, p.entryLives, plan.deliveries,
+          const updated = buildEntryAftermath(
+            changed.value, p.people, p.place, p.reach, p.reachByDirection, p.entryLives, plan.deliveries, p.scene.entry.space,
           );
+          if (!updated.ok) return fail(updated.code);
+          aftermath = updated.value;
           afterReach = aftermath.reach as readonly StageReach[];
         }
 
