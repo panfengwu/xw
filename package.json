@@ -1,0 +1,53 @@
+{
+  "name": "@local/dsh-writing",
+  "version": "0.2.66",
+  "private": true,
+  "type": "module",
+  "description": "DSH writing preset: continuation, story records, character knowledge, relationship changes, plotline recall, author-confirmed old-chapter backfill, and opt-in world sandbox, read-only author profiles/ledger and isolated character actors.",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./client-host.js",
+    "./core": "./dist/adapters/desktop/plugin.js",
+    "./actor-scope": "./dist/adapters/desktop/actor-scope.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "dist",
+    "scripts/check-opening-delivery.mjs",
+    "scripts/rollback-speech-to-0.2.60.mjs",
+    "resources",
+    "client.js",
+    "client-host.js",
+    "cordis.patch.yml",
+    "skills",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.18.0",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check:delivery": "node scripts/check-opening-delivery.mjs",
+    "sync:habits": "tsc -p tsconfig.json && node scripts/sync-author-habits.mjs",
+    "check:habits": "tsc -p tsconfig.json && node scripts/sync-author-habits.mjs --check",
+    "test": "tsc -p tsconfig.json && node scripts/sync-author-habits.mjs --check && node --test"
+  }
+}
